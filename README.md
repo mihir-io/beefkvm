@@ -240,41 +240,38 @@ fingerprint once:
 apcp-probe --host bmc.example --learn-pin
 ```
 
-Then start the console:
+Start the console with the BMC address and pin:
 
 ```sh
-beefkvm \
-  --host bmc.example \
-  --user admin \
-  --pass "$BMC_PASS" \
-  --pin  "$BMC_PIN" \
-  --ipmi-user admin --ipmi-pass "$BMC_PASS"
+beefkvm --host bmc.example --pin "$BMC_PIN"
 ```
 
-It prints a URL containing a one-time session token. Open it:
+Open `http://127.0.0.1:8080` and sign in with your BMC username and password.
+The browser stays signed in across page reloads and browser restarts for
+12 hours by default. Set `--session-timeout` (for example, `8h`) to change that
+duration. Signing out, expiration, or restarting beefkvm ends the session.
+One browser session can control the BMC at a time, and tabs in the same browser
+share it.
 
-```
-beefkvm: listening on http://127.0.0.1:8080?t=<token>
-```
+The sign-in credentials also enable the IPMI tabs if the BMC account has IPMI
+access. Use `--ipmi-user` and `--ipmi-pass` (or `BMC_IPMI_USER` and
+`BMC_IPMI_PASS`) for a separate IPMI account.
 
-Credentials are also read from `BMC_HOST`, `BMC_USER`, `BMC_PASS`, `BMC_PIN`,
-`BMC_IPMI_USER`, and `BMC_IPMI_PASS`, which keeps them out of your shell
-history and process list.
-
-Omit `--ipmi-user`/`--ipmi-pass` to run KVM-only; the power, sensor, event,
-user, network, and serial features simply stay unavailable.
+For existing launch-time workflows, `--pass` or `BMC_PASS` still selects the
+local token mode and prints the URL to open. `--user` and `BMC_USER` select the
+BMC account in that mode. Remove the startup password to use browser sign-in.
 
 ## Security posture
 
 Please read this before exposing it to anything.
 
-- **The web UI is plain HTTP and is meant to be local.** It defaults to
-  `127.0.0.1`. Access is gated by a random 256-bit per-run token, carried in
-  the URL and then a cookie, plus a same-origin check on the WebSocket.
-- **A token in a URL is not a strong secret.** It can land in shell history,
-  proxy logs, and browser history. If you bind to a LAN address with
-  `--listen`, put it behind a TLS-terminating reverse proxy and your own
-  authentication. There is no HTTPS, no session timeout, and no audit log yet.
+- The listener defaults to `127.0.0.1`. For an OpenWRT LAN deployment, bind or
+  publish it only on the LAN side. Serve the browser UI through an HTTPS
+  reverse proxy that preserves the public Host header and supports WebSocket
+  upgrades. Run beefkvm with `--secure-cookie` behind that proxy so the browser
+  sends its session cookie over HTTPS only.
+- Use browser sign-in for a shared LAN service. Launch-time token mode prints
+  a URL credential intended for local use.
 - **Certificate pinning is the only transport authentication.** A pin mismatch
   aborts the connection. Learn the pin over a network you trust.
 - **A BMC is total control of the machine** — power, boot device, virtual

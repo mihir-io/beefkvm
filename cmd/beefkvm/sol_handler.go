@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"sync"
@@ -13,10 +14,6 @@ import (
 // frame from the server reports status/errors to the terminal. Only one SOL
 // session may be active on the BMC at a time.
 func (b *bridge) serveSOL(w http.ResponseWriter, r *http.Request) {
-	if !b.checkToken(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
 	if b.ipmi == nil {
 		http.Error(w, "IPMI not configured (no --ipmi-user)", http.StatusServiceUnavailable)
 		return
@@ -27,6 +24,8 @@ func (b *bridge) serveSOL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.Close()
+	stop := context.AfterFunc(r.Context(), func() { c.Close() })
+	defer stop()
 
 	var wmu sync.Mutex // gorilla conns allow only one concurrent writer
 	writeText := func(s string) {

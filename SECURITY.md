@@ -31,13 +31,12 @@ These are documented in the README's security section and are **not** what the
 process above is for. Reporting them isn't a vulnerability report; improving
 them is very welcome as a PR.
 
-- **The web UI is plain HTTP** and defaults to `127.0.0.1`. There is no HTTPS,
-  no session timeout, and no audit log.
-- **Access is gated by one random 256-bit per-run token** carried in the URL
-  and then a cookie, plus a same-origin check on the WebSocket. A token in a
-  URL is not a strong secret: it can reach shell history, proxy logs, and
-  browser history. If you bind to a non-loopback address with `--listen`, put a
-  TLS-terminating reverse proxy and real authentication in front of it.
+- The listener is HTTP and defaults to loopback. For access over a LAN, place
+  it behind an HTTPS reverse proxy and use `--secure-cookie`.
+- Browser sign-in verifies the submitted credentials with the BMC. One
+  browser session is active at a time and expires server-side after 12 hours
+  by default. Launch-time mode still uses a per-run token in its initial URL
+  for local workflows.
 - **Certificate pinning is the only transport authentication** to the BMC. The
   BMC's certificate is self-signed and typically expired, so it cannot be
   validated against a CA. Learn the pin over a network you trust; a mismatch

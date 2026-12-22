@@ -2,27 +2,34 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>beefkvm — BMC console</title>
+<link rel="stylesheet" href="/base.css">
 <style>
-  html, body { margin: 0; padding: 0; height: 100%; background: #111; color: #ddd; font: 13px/1.4 -apple-system, BlinkMacSystemFont, sans-serif; }
-  #wrap { display: flex; flex-direction: column; height: 100%; }
-  header { padding: 8px 12px; background: #222; display: flex; align-items: center; gap: 12px; }
+  #wrap { display: flex; flex-direction: column; height: 100%; height: 100dvh; overflow: hidden; }
+  #wrap > :not(#main) { flex-shrink: 0; }
+  .console-name { display: flex; flex: 1; flex-wrap: wrap; align-items: center; column-gap: 12px; }
+  .power-controls { display: flex; align-items: center; gap: 12px; }
+  .power-indicator { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+  #power-led { width: 10px; height: 10px; border-radius: 50%; background: #555; }
+  #power-state { color: #888; }
   header .status { font-weight: bold; }
   header .status.disconnected { color: #e88; }
   header .status.connected { color: #7d7; }
-  nav.tabs { display: flex; background: #1a1a1a; border-bottom: 1px solid #333; }
-  nav.tabs button { background: transparent; color: #aaa; border: none; padding: 8px 16px; cursor: pointer; font: inherit; border-right: 1px solid #333; }
+  nav.tabs { display: flex; overflow-x: auto; background: #1a1a1a; border-bottom: 1px solid #333; }
+  nav.tabs button { flex: none; background: transparent; color: #aaa; border: none; padding: 8px 16px; cursor: pointer; font: inherit; border-right: 1px solid #333; }
   nav.tabs button.active { background: #222; color: #fff; border-bottom: 2px solid #4a90e2; }
   nav.tabs button:hover:not(.active) { background: #262626; color: #ddd; }
+  #view-picker, #typing-toggle, #software-toggle, .power-menu summary, .keyboard-menu summary { display: none; }
   #key-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px 12px; background: #1a1a1a; border-bottom: 1px solid #333; }
   #key-bar button { background: #2a2a2a; color: #ddd; border: 1px solid #444; padding: 4px 10px; font: inherit; border-radius: 3px; cursor: pointer; }
   #key-bar button:hover { background: #333; }
   #key-bar button.mod.held { background: #4a90e2; color: #fff; border-color: #6ab0ff; }
   #key-bar .sep { width: 1px; height: 20px; background: #333; margin: 0 4px; }
   #key-bar .label { color: #777; font-size: 11px; }
-  #main { flex: 1; display: flex; justify-content: center; align-items: center; overflow: hidden; }
+  #main { flex: 1; min-height: 0; display: flex; justify-content: center; align-items: center; overflow: hidden; }
   #main.media-view { display: block; overflow: auto; padding: 16px 24px; }
-  #screen { border: 1px solid #444; image-rendering: pixelated; image-rendering: crisp-edges; }
+  #screen { display: block; border: 1px solid #444; image-rendering: pixelated; image-rendering: crisp-edges; }
   #screen.captured { cursor: none; }
   .hint { font-size: 12px; color: #888; padding: 6px 12px; background: #1a1a1a; border-top: 1px solid #333; }
   .panel-hidden { display: none !important; }
@@ -31,6 +38,7 @@
   .media-actions button { cursor: pointer; }
   .media-actions button:hover { background: #333; }
   .media-actions input[type=text] { min-width: 320px; }
+  .table-scroll { overflow-x: auto; }
   table.mounts { width: 100%; border-collapse: collapse; margin-top: 8px; }
   table.mounts th, table.mounts td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #2a2a2a; font-size: 13px; }
   table.mounts th { color: #888; font-weight: 500; }
@@ -79,31 +87,120 @@
           white-space: pre-wrap; word-break: break-all; border: 1px solid #333; border-radius: 3px; outline: none; }
   #term:focus { border-color: #4a90e2; }
   #serial-msg.connected { color: #7d7; }
+
+  @media (max-width: 760px), (max-width: 1024px) and (pointer: coarse) {
+    .console-header, .view-bar { position: relative; gap: 8px; padding: 4px 8px; }
+    .console-name { column-gap: 8px; }
+    #dims { color: #aaa; font-size: 11px; }
+    nav.tabs { display: none; }
+    .view-bar { display: flex; align-items: center; background: #1a1a1a; border-bottom: 1px solid #333; }
+    #view-picker { display: block; flex: 1; min-width: 0; }
+    #typing-toggle, #software-toggle { display: block; }
+    .view-bar.typing-active > :not(#typing-bar) { display: none; }
+    #typing-bar:not([hidden]) { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; }
+    #typing-input {
+      box-sizing: border-box; flex: 1; min-width: 0; height: 44px; resize: none;
+      background: #2a2a2a; color: #ddd; border: 1px solid #444;
+      border-radius: 3px; padding: 8px; font: inherit; font-size: 16px;
+    }
+    #typing-input:focus-visible { outline: 2px solid #4a90e2; outline-offset: 1px; }
+    .power-menu summary, .keyboard-menu summary { display: flex; align-items: center; list-style: none; }
+    .power-menu summary::-webkit-details-marker, .keyboard-menu summary::-webkit-details-marker { display: none; }
+    .power-controls, #key-bar {
+      position: absolute; z-index: 1; top: 100%; right: 8px; box-sizing: border-box;
+      width: min(calc(100% - 16px), 360px); max-height: 55dvh; overflow-y: auto;
+      gap: 8px; padding: 8px; background: #1a1a1a; border: 1px solid #444; border-radius: 3px;
+    }
+    .power-controls { flex-wrap: wrap; }
+    .view-bar button, .view-bar select, .view-bar summary, .console-header button,
+    .console-header summary, .power-controls select, .media-view button, .media-view select,
+    #software-keyboard #key-bar button {
+      box-sizing: border-box; min-height: 44px;
+    }
+    #view-picker, .power-controls button, .power-controls select {
+      background: #2a2a2a; color: #ddd; border: 1px solid #444;
+      border-radius: 3px; padding: 4px 10px; font: inherit;
+    }
+    #capture { max-width: 100%; }
+    #main.media-view { padding: 12px; }
+    #screen { image-rendering: auto; }
+    .events-actions { flex-wrap: wrap; }
+    .media-actions input[type=text], .media-actions input[type=password] {
+      box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; font-size: 16px;
+    }
+    #system-groups, #net-groups { overflow-wrap: anywhere; }
+
+    #software-keyboard:not([hidden]) {
+      --soft-key-height: clamp(28px, 5.5dvh, 44px);
+      display: grid; gap: 4px; padding: 4px 6px max(4px, env(safe-area-inset-bottom));
+      background: #1a1a1a; border-top: 1px solid #333;
+    }
+    .software-tools { position: relative; display: flex; justify-content: space-between; align-items: center; }
+    .software-tools summary, .software-tools > button {
+      box-sizing: border-box; min-height: 36px;
+    }
+    #software-keyboard #key-bar {
+      right: auto; left: 0; max-height: calc(5 * var(--soft-key-height) + 16px);
+    }
+    #software-keyboard #key-bar .mod, #software-keyboard #key-bar .label,
+    #software-keyboard #key-bar .sep { display: none; }
+    .soft-rows { display: grid; gap: 4px; min-width: 0; }
+    .soft-row { display: flex; gap: 3px; min-width: 0; }
+    .soft-bottom { display: grid; grid-template-columns: minmax(0, 1fr) clamp(82px, 21vw, 130px); gap: 4px; }
+    .soft-arrows {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-rows: repeat(2, var(--soft-key-height)); gap: 4px 3px;
+    }
+    .soft-arrows [data-code=ArrowUp] { grid-area: 1 / 2; }
+    .soft-arrows [data-code=ArrowLeft] { grid-area: 2 / 1; }
+    .soft-arrows [data-code=ArrowDown] { grid-area: 2 / 2; }
+    .soft-arrows [data-code=ArrowRight] { grid-area: 2 / 3; }
+    .soft-key {
+      flex: 1 1 0; min-width: 0; height: var(--soft-key-height); padding: 0 1px; box-sizing: border-box;
+      border: 1px solid #444; border-radius: 3px; background: #2a2a2a; color: #ddd; font: inherit;
+      font-size: clamp(13px, 4vw, 17px); font-weight: 600; touch-action: manipulation;
+      -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; cursor: pointer;
+    }
+    .soft-key.special { background: #222; font-size: clamp(10px, 2.8vw, 13px); }
+    .soft-arrows .soft-key { font-size: 16px; }
+    .soft-key:is([data-code=Backspace], [data-code=Enter], [data-code=ShiftLeft], [data-code=ControlLeft]) { flex-grow: 1.6; }
+    .soft-key[data-code=Space] { flex-grow: 4; }
+    .soft-key:active, .soft-key[aria-pressed=true] { background: #4a90e2; color: #111; border-color: #6ab0ff; }
+    .soft-key:focus-visible { outline: 2px solid #4a90e2; outline-offset: 1px; }
+  }
+  @media (pointer: coarse) { .hint { display: none; } }
 </style>
 </head>
 <body>
 <div id="wrap">
-  <header>
-    <span>beefkvm</span>
-    <span id="status" class="status disconnected">connecting…</span>
-    <span id="dims"></span>
-    <span style="flex: 1"></span>
-    <span id="power-led" title="Power state" style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#555;margin-right:4px;"></span>
-    <span id="power-state" style="color:#888;margin-right:8px;">?</span>
-    <button id="btn-power-on" title="Power On">⏻ On</button>
-    <button id="btn-power-off" title="Hard Power Off">⏹ Off</button>
-    <button id="btn-power-reset" title="Hard Reset">↻ Reset</button>
-    <button id="btn-power-soft" title="Soft (ACPI) Shutdown">Soft</button>
-    <select id="boot-device" title="One-time boot device on next start">
-      <option value="">Boot: default</option>
-      <option value="pxe">PXE</option>
-      <option value="cd">CD/DVD</option>
-      <option value="hdd">HDD</option>
-      <option value="bios">BIOS Setup</option>
-    </select>
-    <button id="capture" style="margin-left:8px;">Click screen to capture</button>
+  <header class="console-header">
+    <div class="console-name">
+      <span>beefkvm</span>
+      <span id="status" class="status disconnected">connecting…</span>
+      <span id="dims"></span>
+    </div>
+    <details id="power-menu" class="power-menu" open>
+      <summary class="session-button">Power</summary>
+      <div class="power-controls">
+        <span class="power-indicator" title="Power state"><span id="power-led"></span><span id="power-state">?</span></span>
+        <button id="btn-power-on" title="Power On">⏻ On</button>
+        <button id="btn-power-off" title="Hard Power Off">⏹ Off</button>
+        <button id="btn-power-reset" title="Hard Reset">↻ Reset</button>
+        <button id="btn-power-soft" title="Soft (ACPI) Shutdown">Soft</button>
+        <select id="boot-device" title="One-time boot device on next start">
+          <option value="">Boot: default</option>
+          <option value="pxe">PXE</option>
+          <option value="cd">CD/DVD</option>
+          <option value="hdd">HDD</option>
+          <option value="bios">BIOS Setup</option>
+        </select>
+      </div>
+    </details>
+    <form method="post" action="/logout">
+      <button class="session-button" type="submit">Sign out</button>
+    </form>
   </header>
-  <nav class="tabs">
+  <nav class="tabs" aria-label="BMC views">
     <button id="tab-console" class="active" data-panel="panel-console">Console</button>
     <button id="tab-media" data-panel="panel-media">Media</button>
     <button id="tab-sensors" data-panel="panel-sensors">Sensors</button>
@@ -113,24 +210,39 @@
     <button id="tab-users" data-panel="panel-users">Users</button>
     <button id="tab-network" data-panel="panel-network">Network</button>
   </nav>
-  <div id="key-bar" role="toolbar" aria-label="Keyboard macros">
-    <span class="label">Hold</span>
-    <button class="mod" data-mod="224">Ctrl</button>
-    <button class="mod" data-mod="226">Alt</button>
-    <button class="mod" data-mod="225">Shift</button>
-    <button class="mod" data-mod="227">Meta</button>
-    <span class="sep"></span>
-    <button data-combo="224,226,76">Ctrl+Alt+Del</button>
-    <button data-combo="226,43">Alt+Tab</button>
-    <button data-combo="224,226,58">C-A-F1</button>
-    <button data-combo="224,226,59">F2</button>
-    <button data-combo="224,226,60">F3</button>
-    <button data-combo="224,226,61">F4</button>
-    <button data-combo="224,226,62">F5</button>
-    <button data-combo="224,226,63">F6</button>
-    <button data-combo="224,226,42">C-A-Bksp</button>
-    <span class="sep"></span>
-    <button id="paste-btn">Paste…</button>
+  <div class="view-bar">
+    <select id="view-picker" aria-label="BMC view"></select>
+    <button id="typing-toggle" class="session-button" type="button" aria-expanded="false" aria-controls="typing-bar" disabled>Type</button>
+    <button id="software-toggle" class="session-button" type="button" aria-expanded="false" aria-controls="software-keyboard" disabled>Keyboard</button>
+    <details id="keyboard-menu" class="keyboard-menu" open>
+      <summary class="session-button">Shortcuts</summary>
+      <div id="key-bar" role="toolbar" aria-label="Keyboard macros">
+        <button id="capture">Capture keyboard</button>
+        <span class="sep"></span>
+        <span class="label">Hold</span>
+        <button class="mod" data-mod="224">Ctrl</button>
+        <button class="mod" data-mod="226">Alt</button>
+        <button class="mod" data-mod="225">Shift</button>
+        <button class="mod" data-mod="227">Meta</button>
+        <span class="sep"></span>
+        <button data-combo="224,226,76">Ctrl+Alt+Del</button>
+        <button data-combo="226,43">Alt+Tab</button>
+        <button data-combo="224,226,58">C-A-F1</button>
+        <button data-combo="224,226,59">F2</button>
+        <button data-combo="224,226,60">F3</button>
+        <button data-combo="224,226,61">F4</button>
+        <button data-combo="224,226,62">F5</button>
+        <button data-combo="224,226,63">F6</button>
+        <button data-combo="224,226,42">C-A-Bksp</button>
+        <span class="sep"></span>
+        <button id="paste-btn">Paste…</button>
+      </div>
+    </details>
+    <div id="typing-bar" hidden>
+      <label for="typing-input">Typing</label>
+      <textarea id="typing-input" rows="1" aria-label="Type into the console" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter"></textarea>
+      <button id="typing-done" class="session-button" type="button">Done</button>
+    </div>
   </div>
   <div id="main">
     <div id="panel-console">
@@ -153,7 +265,7 @@
         <label><input type="checkbox" id="server-writable"> writable</label>
         <button id="mount-server">Mount server-side path</button>
       </div>
-      <table class="mounts">
+      <div class="table-scroll"><table class="mounts">
         <thead><tr>
           <th>Drive</th><th>Type</th><th>Path</th><th>Size</th>
           <th>Read</th><th>Written</th><th>Since</th><th></th>
@@ -161,7 +273,7 @@
         <tbody id="mounts-body">
           <tr><td colspan="8" style="color:#666;padding:12px;">No media mounted.</td></tr>
         </tbody>
-      </table>
+      </table></div>
       <div id="media-msg"></div>
     </div>
     <div id="panel-sensors" class="panel-hidden">
@@ -175,7 +287,7 @@
         <span style="flex:1"></span>
         <button id="events-clear" class="danger">Clear SEL…</button>
       </div>
-      <table class="events">
+      <div class="table-scroll"><table class="events">
         <thead><tr>
           <th style="width:170px;">Time</th>
           <th style="width:60px;">Sensor</th>
@@ -186,7 +298,7 @@
         <tbody id="events-body">
           <tr><td colspan="5" style="color:#666;padding:12px;">No events loaded.</td></tr>
         </tbody>
-      </table>
+      </table></div>
       <div id="events-msg"></div>
     </div>
     <div id="panel-system" class="panel-hidden">
@@ -210,7 +322,7 @@
         <button id="users-refresh">Refresh</button>
         <span class="info" id="users-msg"></span>
       </div>
-      <table class="events">
+      <div class="table-scroll"><table class="events">
         <thead><tr>
           <th style="width:50px;">ID</th><th style="width:160px;">Name</th>
           <th style="width:120px;">Privilege</th><th style="width:90px;">Enabled</th>
@@ -219,7 +331,7 @@
         <tbody id="users-body">
           <tr><td colspan="6" style="color:#666;padding:12px;">No users loaded.</td></tr>
         </tbody>
-      </table>
+      </table></div>
       <div id="users-edit" style="margin-top:16px; display:none;">
         <h3 style="font-size:12px;text-transform:uppercase;color:#888;">Edit user <span id="ue-id"></span></h3>
         <div class="media-actions">
@@ -261,6 +373,16 @@
       </div>
     </div>
   </div>
+  <section id="software-keyboard" aria-label="On-screen keyboard" hidden>
+    <div id="software-tools" class="software-tools">
+      <button id="software-close" class="session-button" type="button">Close keyboard</button>
+    </div>
+    <div id="soft-upper" class="soft-rows"></div>
+    <div class="soft-bottom">
+      <div id="soft-lower" class="soft-rows"></div>
+      <div id="soft-arrows" class="soft-arrows" role="group" aria-label="Arrow keys"></div>
+    </div>
+  </section>
   <div class="hint">Click the screen to capture keyboard. Press <kbd>Esc</kbd> twice to release.</div>
 </div>
 <script>
@@ -269,29 +391,87 @@ const ctx = canvas.getContext('2d');
 const status = document.getElementById('status');
 const dims = document.getElementById('dims');
 const mainEl = document.getElementById('main');
+const compactUI = window.matchMedia('(max-width: 760px), (max-width: 1024px) and (pointer: coarse)');
+const powerMenu = document.getElementById('power-menu');
+const keyboardMenu = document.getElementById('keyboard-menu');
+const menus = [powerMenu, keyboardMenu];
+const typingToggle = document.getElementById('typing-toggle');
+const typingBar = document.getElementById('typing-bar');
+const typingInput = document.getElementById('typing-input');
+const softwareToggle = document.getElementById('software-toggle');
+const softwareKeyboard = document.getElementById('software-keyboard');
+const softwareTools = document.getElementById('software-tools');
+const wrap = document.getElementById('wrap');
+// Keep a character before the caret so Backspace generates an input event
+// even after the previous text has been forwarded and cleared.
+const typingMarker = '\u200b';
+let composing = false;
+let nextTypedKeyAt = 0;
 let ws, connected = false, captured = false;
 let fbW = 1024, fbH = 768;
 
-// --- token helpers ---
-const params = new URLSearchParams(location.search);
-const token = params.get('t') || '';
-function tokenQuery() { return token ? '?t=' + encodeURIComponent(token) : ''; }
+function updateMenuLayout() {
+  if (compactUI.matches) {
+    softwareTools.prepend(keyboardMenu);
+  } else {
+    closeTyping();
+    closeSoftwareKeyboard();
+    typingBar.before(keyboardMenu);
+  }
+  menus.forEach(menu => { menu.open = !compactUI.matches; });
+  fitCanvas();
+}
+
+compactUI.addEventListener('change', updateMenuLayout);
+document.addEventListener('pointerdown', (event) => {
+  if (compactUI.matches) {
+    menus.forEach(menu => {
+      if (!menu.contains(event.target)) menu.open = false;
+    });
+  }
+});
+
+// A revoked or expired session closes the video socket. Check auth before
+// reconnecting so the browser returns to sign-in when the cookie is invalid.
+async function sessionIsValid() {
+  try {
+    const response = await fetch('/api/session', { cache: 'no-store' });
+    if (response.status === 401) {
+      location.replace('/');
+      return false;
+    }
+  } catch {
+    // A network interruption is also reported by the WebSocket's close event.
+  }
+  return true;
+}
+
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) sessionIsValid();
+});
 
 // --- WebSocket for video ---
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  ws = new WebSocket(proto + '//' + location.host + '/ws' + tokenQuery());
+  ws = new WebSocket(proto + '//' + location.host + '/ws');
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
     connected = true;
+    nextTypedKeyAt = 0;
+    typingToggle.disabled = false;
+    softwareToggle.disabled = false;
     status.textContent = 'connected';
     status.className = 'status connected';
   };
-  ws.onclose = () => {
+  ws.onclose = async () => {
     connected = false;
+    typingToggle.disabled = true;
+    softwareToggle.disabled = true;
+    closeTyping();
+    closeSoftwareKeyboard();
     status.textContent = 'disconnected';
     status.className = 'status disconnected';
-    setTimeout(connect, 2000);
+    if (await sessionIsValid()) setTimeout(connect, 2000);
   };
   ws.onmessage = (ev) => {
     const buf = new Uint8Array(ev.data);
@@ -330,27 +510,20 @@ function connect() {
   };
 }
 
-// fitCanvas sizes the canvas element so each source pixel maps to a WHOLE
-// number of device pixels. Without this, the 1024x768 backing store is
-// stretched to fill the container at a fractional ratio — and on a Retina
-// display (dpr=2) that fractional upscale blurs the crisp console text even
-// with image-rendering:pixelated. Snapping to an integer device-pixel scale
-// keeps text sharp. The pixel DATA is already correct (verified byte-identical
-// to the server PNG); this only fixes how it's displayed.
+// Fit the entire framebuffer, including when the viewport is smaller
+// than the source. Use whole device pixels on desktop when they fit.
 function fitCanvas() {
   const dpr = window.devicePixelRatio || 1;
-  const avail = document.getElementById('main'); // flex container with real size
-  const availW = avail.clientWidth || window.innerWidth;
-  const availH = avail.clientHeight || window.innerHeight;
-  // Largest integer device-pixel scale that still fits, at least 1.
-  const scaleDev = Math.max(1, Math.floor(Math.min(
-    (availW * dpr) / canvas.width,
-    (availH * dpr) / canvas.height)));
-  canvas.style.width = ((canvas.width * scaleDev) / dpr) + 'px';
-  canvas.style.height = ((canvas.height * scaleDev) / dpr) + 'px';
+  const fit = Math.min((mainEl.clientWidth - 2) / fbW, (mainEl.clientHeight - 2) / fbH);
+  if (fit <= 0) return;
+  const wholePixels = Math.floor(fit * dpr);
+  const scale = compactUI.matches || wholePixels < 1 ? fit : wholePixels / dpr;
+  canvas.style.width = (fbW * scale) + 'px';
+  canvas.style.height = (fbH * scale) + 'px';
 }
 window.addEventListener('resize', fitCanvas);
-fitCanvas();
+new ResizeObserver(fitCanvas).observe(mainEl);
+updateMenuLayout();
 connect();
 
 function send(msg) {
@@ -467,7 +640,12 @@ canvas.addEventListener('keyup', (e) => {
   setTimeout(() => send({ type: 'key', key: h, pressed: false }), 30);
 });
 
-document.getElementById('capture').onclick = () => { canvas.focus(); captured = true; canvas.classList.add('captured'); };
+document.getElementById('capture').onclick = () => {
+  if (compactUI.matches) keyboardMenu.open = false;
+  canvas.focus();
+  captured = true;
+  canvas.classList.add('captured');
+};
 
 // --- keyboard macros: sticky modifiers, preset combos, clipboard paste ---
 // All reuse the same on-wire {type:'key', key:<HID>, pressed} channel as the
@@ -485,9 +663,11 @@ function releaseKey(code) {
 }
 
 function clearMods() {
+  if (!heldMods.size) return;
   heldMods.forEach(code => releaseKey(code));
   heldMods.clear();
   keyBar.querySelectorAll('.mod.held').forEach(b => b.classList.remove('held'));
+  nextTypedKeyAt = Math.max(nextTypedKeyAt, performance.now() + 14);
 }
 
 // Modifier buttons support BOTH interaction styles, and press on pointerdown so
@@ -535,9 +715,7 @@ keyBar.querySelectorAll('.mod').forEach(btn => {
 // the toolbar highlight and the BMC's HID state).
 function sendCombo(codes) {
   clearMods();
-  let t = 0; const step = 25;
-  for (const c of codes) { setTimeout(() => send({ type: 'key', key: c, pressed: true }), t); t += step; }
-  for (const c of [...codes].reverse()) { setTimeout(() => releaseKey(c), t); t += step; }
+  queueChord(codes, 25);
 }
 
 keyBar.querySelectorAll('button[data-combo]').forEach(btn => {
@@ -568,25 +746,221 @@ const CHAR_HID = (() => {
   return m;
 })();
 
-// typeText paces the keystrokes so the emulated USB HID device isn't flooded
-// (a burst drops frames → missing characters). ~14ms/event.
+// Share one timeline across software input and shortcuts so successive
+// key sequences and their modifiers cannot interleave.
+function queueTypedKey(key, pressed, step = 14) {
+  const socket = ws;
+  const now = performance.now();
+  const at = Math.max(now, nextTypedKeyAt);
+  nextTypedKeyAt = at + step;
+  setTimeout(() => {
+    if (ws === socket) send({ type: 'key', key, pressed });
+  }, at - now);
+}
+
+function queueKeystroke(key) {
+  queueTypedKey(key, true);
+  queueTypedKey(key, false);
+}
+
+function queueChord(keys, step = 14) {
+  for (const key of keys) queueTypedKey(key, true, step);
+  for (const key of [...keys].reverse()) {
+    queueTypedKey(key, false, 12);
+    queueTypedKey(key, false, step - 12);
+  }
+}
+
+const softUpper = document.getElementById('soft-upper');
+const softLower = document.getElementById('soft-lower');
+const softArrows = document.getElementById('soft-arrows');
+const softModifiers = new Set();
+let functionLayer = false;
+
+const softUpperRows = [
+  ['Escape', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9', 'Digit0', 'Minus', 'Equal', 'Backspace'],
+  ['Tab', 'KeyQ', 'KeyW', 'KeyE', 'KeyR', 'KeyT', 'KeyY', 'KeyU', 'KeyI', 'KeyO', 'KeyP', 'BracketLeft', 'BracketRight', 'Backslash'],
+  ['ControlLeft', 'KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyG', 'KeyH', 'KeyJ', 'KeyK', 'KeyL', 'Semicolon', 'Quote', 'Enter'],
+];
+const softFunctionRows = [
+  ['Escape', ...Array.from({ length: 12 }, (_, i) => 'F' + (i + 1)), 'Backspace'],
+  ['Tab', 'Insert', 'Home', 'PageUp', 'Delete', 'End', 'PageDown', 'PrintScreen', 'ScrollLock', 'Pause', 'CapsLock'],
+  softUpperRows[2],
+];
+const softLowerRows = [
+  ['ShiftLeft', 'KeyZ', 'KeyX', 'KeyC', 'KeyV', 'KeyB', 'KeyN', 'KeyM', 'Comma', 'Period', 'Slash'],
+  ['Fn', 'AltLeft', 'MetaLeft', 'Backquote', 'Space'],
+];
+const softSymbols = {
+  Digit1: '1!', Digit2: '2@', Digit3: '3#', Digit4: '4$', Digit5: '5%',
+  Digit6: '6^', Digit7: '7&', Digit8: '8*', Digit9: '9(', Digit0: '0)',
+  Minus: '-_', Equal: '=+', BracketLeft: '[{', BracketRight: ']}', Backslash: '\\|',
+  Semicolon: ';:', Quote: '\'"', Backquote: '`~', Comma: ',<', Period: '.>', Slash: '/?',
+};
+const softLabels = {
+  Escape: ['Esc', 'Escape'], Backspace: ['⌫', 'Backspace'],
+  Tab: ['Tab', 'Tab'], ControlLeft: ['Ctrl', 'Control'], Enter: ['Enter', 'Enter'],
+  ShiftLeft: ['Shift', 'Shift'], AltLeft: ['Alt', 'Alt'], MetaLeft: ['Meta', 'Meta'],
+  Fn: ['Fn', 'Function keys'], Space: ['Space', 'Space'],
+  ArrowUp: ['↑', 'Arrow up'], ArrowLeft: ['←', 'Arrow left'],
+  ArrowDown: ['↓', 'Arrow down'], ArrowRight: ['→', 'Arrow right'],
+  Insert: ['Ins', 'Insert'], Delete: ['Del', 'Delete'], Home: ['Home', 'Home'],
+  End: ['End', 'End'], PageUp: ['PgUp', 'Page up'], PageDown: ['PgDn', 'Page down'],
+  PrintScreen: ['PrtSc', 'Print Screen'], ScrollLock: ['ScrLk', 'Scroll Lock'],
+  Pause: ['Pause', 'Pause'], CapsLock: ['Caps', 'Caps Lock'],
+};
+
+function updateSoftKey(button) {
+  const code = button.dataset.code;
+  const shifted = softModifiers.has('ShiftLeft');
+  const symbol = softSymbols[code]?.[shifted ? 1 : 0];
+  const letter = code.startsWith('Key') && (shifted ? code[3] : code[3].toLowerCase());
+  const label = softLabels[code];
+  button.textContent = label?.[0] || symbol || letter || code;
+  button.setAttribute('aria-label', label?.[1] || button.textContent);
+  if (code === 'Fn' || isModifierHID(CODE_TO_HID[code])) {
+    button.setAttribute('aria-pressed', code === 'Fn' ? functionLayer : softModifiers.has(code));
+  }
+}
+
+function makeSoftKey(code) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = (softLabels[code] || /^F\d/.test(code)) ? 'soft-key special' : 'soft-key';
+  button.dataset.code = code;
+  updateSoftKey(button);
+  return button;
+}
+
+function softRow(codes) {
+  const row = document.createElement('div');
+  row.className = 'soft-row';
+  row.append(...codes.map(makeSoftKey));
+  return row;
+}
+
+function renderSoftUpper() {
+  softUpper.replaceChildren(...(functionLayer ? softFunctionRows : softUpperRows).map(softRow));
+}
+
+function closeSoftwareKeyboard() {
+  if (softwareKeyboard.hidden) return;
+  softwareKeyboard.hidden = true;
+  softwareToggle.setAttribute('aria-expanded', 'false');
+  keyboardMenu.open = false;
+  softModifiers.clear();
+  functionLayer = false;
+}
+
+softwareToggle.addEventListener('click', () => {
+  if (!softwareKeyboard.hidden) {
+    closeSoftwareKeyboard();
+    return;
+  }
+  closeTyping();
+  clearMods();
+  renderSoftUpper();
+  softLower.replaceChildren(...softLowerRows.map(softRow));
+  softArrows.replaceChildren(...['ArrowUp', 'ArrowLeft', 'ArrowDown', 'ArrowRight'].map(makeSoftKey));
+  softwareKeyboard.hidden = false;
+  softwareToggle.setAttribute('aria-expanded', 'true');
+});
+document.getElementById('software-close').addEventListener('click', () => {
+  closeSoftwareKeyboard();
+  softwareToggle.focus();
+});
+softwareKeyboard.addEventListener('click', (event) => {
+  const button = event.target.closest('.soft-key');
+  if (!button) return;
+  const code = button.dataset.code;
+  if (code === 'Fn') {
+    functionLayer = !functionLayer;
+    renderSoftUpper();
+    updateSoftKey(button);
+    return;
+  }
+  const hid = CODE_TO_HID[code];
+  if (isModifierHID(hid)) {
+    if (softModifiers.has(code)) softModifiers.delete(code);
+    else softModifiers.add(code);
+    softwareKeyboard.querySelectorAll('.soft-key').forEach(updateSoftKey);
+    return;
+  }
+  // A latched modifier applies to each chord and is released after it.
+  // Closing the keyboard therefore cannot leave a software modifier held.
+  if (softModifiers.size) queueChord([...softModifiers].map(mod => CODE_TO_HID[mod]).concat(hid));
+  else queueKeystroke(hid);
+});
+
 function typeText(text) {
+  if (!text) return;
+  if (text.length > 2000 && !confirm(`Type ${text.length} characters into the target? This takes a moment.`)) return;
   clearMods();
   const SHIFT = 225;
-  let t = 0; const step = 14;
-  let sent = 0;
   for (const ch of text) {
-    if (ch === '\r') continue;
     const e = CHAR_HID[ch];
-    if (!e) continue; // silently skip characters not on the US layout
-    if (e.shift) { setTimeout(() => send({ type: 'key', key: SHIFT, pressed: true }), t); t += step; }
-    setTimeout(() => send({ type: 'key', key: e.hid, pressed: true }), t); t += step;
-    setTimeout(() => send({ type: 'key', key: e.hid, pressed: false }), t); t += step;
-    if (e.shift) { setTimeout(() => send({ type: 'key', key: SHIFT, pressed: false }), t); t += step; }
-    sent++;
+    if (!e) continue;
+    if (e.shift) queueTypedKey(SHIFT, true);
+    queueKeystroke(e.hid);
+    if (e.shift) queueTypedKey(SHIFT, false);
   }
-  return sent;
 }
+
+function resetTypingInput() {
+  typingInput.value = typingMarker;
+  typingInput.setSelectionRange(1, 1);
+}
+
+function syncTypingViewport() {
+  const viewport = window.visualViewport;
+  wrap.style.height = !typingBar.hidden && viewport?.scale === 1 ? viewport.height + 'px' : '';
+}
+
+function closeTyping() {
+  if (typingBar.hidden) return;
+  typingBar.hidden = true;
+  typingBar.parentElement.classList.remove('typing-active');
+  typingToggle.setAttribute('aria-expanded', 'false');
+  typingInput.blur();
+  composing = false;
+  resetTypingInput();
+  syncTypingViewport();
+}
+
+function flushTypingInput() {
+  const text = typingInput.value.replaceAll(typingMarker, '');
+  resetTypingInput();
+  typeText(text);
+}
+
+typingToggle.addEventListener('click', () => {
+  closeSoftwareKeyboard();
+  typingBar.hidden = false;
+  typingBar.parentElement.classList.add('typing-active');
+  typingToggle.setAttribute('aria-expanded', 'true');
+  resetTypingInput();
+  typingInput.focus({ preventScroll: true });
+  syncTypingViewport();
+});
+document.getElementById('typing-done').addEventListener('click', () => {
+  closeTyping();
+  typingToggle.focus();
+});
+window.visualViewport?.addEventListener('resize', syncTypingViewport);
+typingInput.addEventListener('compositionstart', () => { composing = true; });
+typingInput.addEventListener('compositionend', () => {
+  composing = false;
+  if (!typingBar.hidden) flushTypingInput();
+});
+typingInput.addEventListener('input', (event) => {
+  if (event.isComposing || composing || typingBar.hidden) return;
+  if (event.inputType === 'deleteContentBackward' || event.inputType === 'deleteContentForward') {
+    resetTypingInput();
+    queueKeystroke(event.inputType === 'deleteContentBackward' ? 42 : 76);
+  } else {
+    flushTypingInput();
+  }
+});
 
 document.getElementById('paste-btn').addEventListener('click', async () => {
   let text = '';
@@ -598,7 +972,6 @@ document.getElementById('paste-btn').addEventListener('click', async () => {
     text = window.prompt('Clipboard access needs 127.0.0.1 or HTTPS.\nPaste the text to type into the target:') || '';
   }
   if (!text) return;
-  if (text.length > 2000 && !confirm(`Type ${text.length} characters into the target? This takes a moment.`)) return;
   typeText(text);
   canvas.focus();
 });
@@ -606,18 +979,25 @@ document.getElementById('paste-btn').addEventListener('click', async () => {
 // --- tab switching ---
 const panels = ['panel-console','panel-media','panel-sensors','panel-events','panel-system','panel-serial','panel-users','panel-network'];
 const tabs = document.querySelectorAll('nav.tabs button');
+const viewPicker = document.getElementById('view-picker');
+viewPicker.addEventListener('change', () => document.getElementById(viewPicker.value).click());
 tabs.forEach(btn => {
+  viewPicker.add(new Option(btn.textContent, btn.id, btn.classList.contains('active')));
   btn.addEventListener('click', () => {
     tabs.forEach(b => b.classList.toggle('active', b === btn));
+    viewPicker.value = btn.id;
     panels.forEach(p => document.getElementById(p).classList.toggle('panel-hidden', btn.dataset.panel !== p));
     mainEl.classList.toggle('media-view', btn.dataset.panel !== 'panel-console');
-    // The key-bar only applies to the console; hide it elsewhere so it doesn't
-    // steal vertical space (and so fitCanvas measures the right #main height).
     const onConsole = btn.dataset.panel === 'panel-console';
-    keyBar.classList.toggle('panel-hidden', !onConsole);
+    keyboardMenu.classList.toggle('panel-hidden', !onConsole);
+    typingToggle.classList.toggle('panel-hidden', !onConsole);
+    softwareToggle.classList.toggle('panel-hidden', !onConsole);
+    if (compactUI.matches) keyboardMenu.open = false;
     // Leaving console: drop capture so keys don't get swallowed, and release any
     // sticky modifier so it can't strand the target's HID device as held.
     if (!onConsole) {
+      closeTyping();
+      closeSoftwareKeyboard();
       clearMods();
       captured = false;
       canvas.blur();
@@ -643,7 +1023,7 @@ const netMsg = document.getElementById('net-msg');
 async function refreshNetwork() {
   netMsg.textContent = 'loading…';
   try {
-    const r = await fetch('/api/network' + tokenQuery(), { credentials: 'same-origin' });
+    const r = await fetch('/api/network', { credentials: 'same-origin' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const c = await r.json();
     document.getElementById('net-groups').innerHTML = kvTable('BMC LAN (channel ' + c.channel + ')', [
@@ -674,7 +1054,7 @@ document.getElementById('net-apply').addEventListener('click', async () => {
   const m = document.getElementById('net-apply-msg');
   m.textContent = 'applying…';
   try {
-    const r = await fetch('/api/network' + tokenQuery(), {
+    const r = await fetch('/api/network', {
       method: 'POST', credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     });
@@ -692,7 +1072,7 @@ let usersCache = [];
 async function refreshUsers() {
   usersMsg.textContent = 'loading…';
   try {
-    const r = await fetch('/api/users' + tokenQuery(), { credentials: 'same-origin' });
+    const r = await fetch('/api/users', { credentials: 'same-origin' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     usersCache = await r.json();
     renderUsers();
@@ -737,7 +1117,7 @@ ue('ue-apply').addEventListener('click', async () => {
   if (pass) body.password = pass;
   ue('ue-msg').textContent = 'applying…';
   try {
-    const r = await fetch('/api/users' + tokenQuery(), {
+    const r = await fetch('/api/users', {
       method: 'POST', credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     });
@@ -773,7 +1153,7 @@ function termWrite(text) {
 function serialConnect() {
   if (solWS && (solWS.readyState === 0 || solWS.readyState === 1)) return;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  solWS = new WebSocket(proto + '//' + location.host + '/ws/sol' + tokenQuery());
+  solWS = new WebSocket(proto + '//' + location.host + '/ws/sol');
   solWS.binaryType = 'arraybuffer';
   solWS.onopen = () => { serialMsg.textContent = 'connected'; serialMsg.className = 'info connected'; term.focus(); };
   solWS.onclose = () => { serialMsg.textContent = 'disconnected'; serialMsg.className = 'info'; };
@@ -836,7 +1216,7 @@ async function refreshSystem() {
   const groups = document.getElementById('system-groups');
   msg.textContent = 'loading…';
   try {
-    const r = await fetch('/api/system' + tokenQuery(), { credentials: 'same-origin' });
+    const r = await fetch('/api/system', { credentials: 'same-origin' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const d = await r.json();
     let html = '';
@@ -869,7 +1249,7 @@ async function refreshSystem() {
     }
     // BMC TLS certificate (separate endpoint; best-effort).
     try {
-      const cr = await fetch('/api/cert' + tokenQuery(), { credentials: 'same-origin' });
+      const cr = await fetch('/api/cert', { credentials: 'same-origin' });
       if (cr.ok) {
         const c = await cr.json();
         const exp = c.expired ? `EXPIRED` : `${c.days_remaining} days left`;
@@ -884,7 +1264,7 @@ async function refreshSystem() {
     } catch (e) { /* cert is optional */ }
     // Smart-card (CAC/PIV) reader status.
     try {
-      const sr = await fetch('/api/smartcard' + tokenQuery(), { credentials: 'same-origin' });
+      const sr = await fetch('/api/smartcard', { credentials: 'same-origin' });
       if (sr.ok) {
         const s = await sr.json();
         html += kvTable('Smart card (CAC/PIV redirection)', [
@@ -930,7 +1310,7 @@ function showMsg(text, ok) {
 
 async function refreshMounts() {
   try {
-    const r = await fetch('/api/vm/status' + tokenQuery(), { credentials: 'same-origin' });
+    const r = await fetch('/api/vm/status', { credentials: 'same-origin' });
     if (!r.ok) throw new Error(await r.text());
     const rows = await r.json();
     if (!rows.length) {
@@ -964,7 +1344,7 @@ async function refreshMounts() {
 async function unmount(driveID) {
   if (!confirm(`Unmount drive ${driveID}? The guest OS will see it disappear.`)) return;
   try {
-    const r = await fetch('/api/vm/unmount' + tokenQuery(), {
+    const r = await fetch('/api/vm/unmount', {
       method: 'POST',
       credentials: 'same-origin',
       headers: {'Content-Type': 'application/json'},
@@ -992,7 +1372,7 @@ uploadInput.addEventListener('change', async () => {
   showMsg('uploading ' + f.name + ' (' + fmtBytes(f.size) + ')…', true);
   const fd = new FormData();
   fd.append('file', f);
-  const q = tokenQuery() + (tokenQuery() ? '&' : '?') + 'type=' + encodeURIComponent(pendingUploadType);
+  const q = '?type=' + encodeURIComponent(pendingUploadType);
   try {
     const r = await fetch('/api/vm/upload' + q, {
       method: 'POST',
@@ -1013,7 +1393,7 @@ document.getElementById('mount-server').addEventListener('click', async () => {
   const writable = document.getElementById('server-writable').checked;
   if (!path) { showMsg('server path required', false); return; }
   try {
-    const r = await fetch('/api/vm/mount' + tokenQuery(), {
+    const r = await fetch('/api/vm/mount', {
       method: 'POST',
       credentials: 'same-origin',
       headers: {'Content-Type': 'application/json'},
@@ -1055,7 +1435,7 @@ function startSensorsStream() {
   if (sensorsES) return;
   sensorsMsg.textContent = '';
   try {
-    sensorsES = new EventSource('/api/sensors/stream' + tokenQuery(), { withCredentials: true });
+    sensorsES = new EventSource('/api/sensors/stream', { withCredentials: true });
   } catch (e) {
     sensorsMsg.textContent = 'stream error: ' + e.message;
     return;
@@ -1185,7 +1565,7 @@ const eventsSummary = document.getElementById('events-summary');
 async function refreshEvents() {
   eventsMsg.textContent = '';
   try {
-    const r = await fetch('/api/sel?limit=500' + (tokenQuery() ? '&t=' + encodeURIComponent(token) : ''),
+    const r = await fetch('/api/sel?limit=500',
       { credentials: 'same-origin' });
     if (!r.ok) throw new Error(await r.text());
     const data = await r.json();
@@ -1224,7 +1604,7 @@ document.getElementById('events-refresh').addEventListener('click', refreshEvent
 document.getElementById('events-clear').addEventListener('click', async () => {
   if (!confirm('Clear the entire System Event Log? This cannot be undone.')) return;
   try {
-    const r = await fetch('/api/sel' + tokenQuery(), { method: 'DELETE', credentials: 'same-origin' });
+    const r = await fetch('/api/sel', { method: 'DELETE', credentials: 'same-origin' });
     if (!r.ok) throw new Error(await r.text());
     eventsMsg.textContent = 'SEL cleared.';
     refreshEvents();
@@ -1244,7 +1624,7 @@ const bootSel = document.getElementById('boot-device');
 
 async function refreshPower() {
   try {
-    const r = await fetch('/api/power/status' + tokenQuery(), { credentials: 'same-origin' });
+    const r = await fetch('/api/power/status', { credentials: 'same-origin' });
     if (!r.ok) throw new Error(r.status);
     const j = await r.json();
     const on = j.power === 'on';
@@ -1266,7 +1646,7 @@ async function refreshPower() {
 async function powerAction(action, needsConfirm) {
   if (needsConfirm && !confirm('Confirm ' + action.toUpperCase() + '?')) return;
   try {
-    const r = await fetch('/api/power' + tokenQuery(), {
+    const r = await fetch('/api/power', {
       method: 'POST', credentials: 'same-origin',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({action}),
@@ -1287,7 +1667,7 @@ bootSel.addEventListener('change', async () => {
   const dev = bootSel.value;
   if (!dev) return;
   try {
-    const r = await fetch('/api/power/boot' + tokenQuery(), {
+    const r = await fetch('/api/power/boot', {
       method: 'POST', credentials: 'same-origin',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({device: dev}),

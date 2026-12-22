@@ -22,6 +22,9 @@ const (
 	SessionTypeKVMVMSubchannel SessionType = 4 // KVM's own VM subchannel; SSL
 )
 
+// ErrKVMLoginRejected indicates that the BMC denied the KVM login.
+var ErrKVMLoginRejected = errors.New("apcp: KVM login rejected")
+
 // Session drives the client half of the APCP handshake and holds the
 // resulting authenticated stream. It never dials TCP or upgrades TLS itself;
 // callers supply hooks. That keeps the state machine testable and lets
@@ -138,6 +141,15 @@ func (s *Session) Open() error {
 		lr, err := ReadAVPTFrame(conn)
 		if err != nil {
 			return fmt.Errorf("apcp.Session: read KVM login response: %w", err)
+		}
+		if (lr.ID != 33536 && lr.ID != 33541) || len(lr.Payload) == 0 {
+			return fmt.Errorf("apcp.Session: invalid KVM login response (id=%d, %d bytes)", lr.ID, len(lr.Payload))
+		}
+		if lr.Payload[0] != 0 {
+			return fmt.Errorf("%w: status %d", ErrKVMLoginRejected, lr.Payload[0])
+		}
+		if len(lr.Payload) < 9 || (lr.ID == 33541 && len(lr.Payload) < 10) {
+			return fmt.Errorf("apcp.Session: incomplete KVM login response (id=%d, %d bytes)", lr.ID, len(lr.Payload))
 		}
 		s.KVMLoginResponse = DecodeKVMLoginResponse(lr)
 		s.Conn = conn

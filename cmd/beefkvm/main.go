@@ -13,26 +13,21 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/subtle"
 	"embed"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"image"
 	"image/png"
 	"io"
-	"io/fs"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -62,14 +57,13 @@ func main() {
 		pass     = flag.String("pass", envOr("BMC_PASS", ""), "BMC password")
 		pin      = flag.String("pin", envOr("BMC_PIN", ""), "BMC cert fingerprint")
 		listen   = flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
+		lifetime = flag.Duration("session-timeout", 12*time.Hour, "browser sign-in lifetime")
+		secure   = flag.Bool("secure-cookie", false, "require HTTPS for the session cookie (for TLS reverse proxies)")
 		videoRes = flag.String("res", "1024x768", "initial video resolution")
 		iso      = flag.String("iso", "", "optional ISO to mount via KVM-VM subchannel (SessionType=4)")
 
-		// IPMI over LAN (UDP 623) — separate credentials from the APCP
-		// KVM/VM channel. Defaults reuse the BMC user/pass which usually
-		// have IPMI privileges too. Empty user disables sensors + SEL.
-		ipmiUser    = flag.String("ipmi-user", envOr("BMC_IPMI_USER", envOr("BMC_USER", "")), "IPMI user (empty disables /api/sensors + /api/sel)")
-		ipmiPass    = flag.String("ipmi-pass", envOr("BMC_IPMI_PASS", envOr("BMC_PASS", "")), "IPMI password")
+		ipmiUser    = flag.String("ipmi-user", os.Getenv("BMC_IPMI_USER"), "optional separate IPMI user")
+		ipmiPass    = flag.String("ipmi-pass", os.Getenv("BMC_IPMI_PASS"), "optional separate IPMI password")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
@@ -80,32 +74,64 @@ func main() {
 	if *host == "" {
 		log.Fatal("beefkvm: --host (or BMC_HOST) is required, e.g. --host bmc.example or an IP")
 	}
-	if *pass == "" || *pin == "" {
-		log.Fatal("beefkvm: --pass and --pin (or BMC_PASS/BMC_PIN) required; " +
+	if *pin == "" {
+		log.Fatal("beefkvm: --pin (or BMC_PIN) is required; " +
 			"learn the pin with: apcp-probe --host <bmc> --learn-pin")
+	}
+	if *lifetime < time.Second {
+		log.Fatal("beefkvm: --session-timeout must be at least 1s")
 	}
 
 	w, h := 1024, 768
 	fmt.Sscanf(*videoRes, "%dx%d", &w, &h)
-
-	bmcAddr := net.JoinHostPort(*host, strconv.Itoa(*port))
-
-	// One-shot random session token: required on every /ws upgrade and on
-	// / requests as a cookie. Printed once to the operator terminal so
-	// only they can reach the service — this is a single-user local tool.
-	tokenBytes := make([]byte, 32)
-	if _, err := rand.Read(tokenBytes); err != nil {
-		log.Fatalf("beefkvm: rand: %v", err)
+	cfg := bridgeConfig{
+		addr: net.JoinHostPort(*host, strconv.Itoa(*port)),
+		host: *host, pin: *pin, iso: *iso,
+		width: w, height: h,
+		ipmiUser: *ipmiUser, ipmiPass: *ipmiPass,
 	}
-	token := hex.EncodeToString(tokenBytes)
+	if *pass != "" {
+		// Keep the historical environment fallbacks in launch-time mode.
+		set := make(map[string]bool)
+		flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+		if !set["ipmi-user"] && cfg.ipmiUser == "" {
+			cfg.ipmiUser = os.Getenv("BMC_USER")
+		}
+		if !set["ipmi-pass"] && cfg.ipmiPass == "" {
+			cfg.ipmiPass = os.Getenv("BMC_PASS")
+		}
+	}
+	server := &consoleServer{
+		config: cfg, lifetime: *lifetime, secureCookie: *secure, legacy: *pass != "",
+	}
+	if server.legacy {
+		// Preserve the launch-time mode for existing CLI and environment callers.
+		session, err := server.openSession(*user, *pass)
+		if err != nil {
+			log.Fatalf("beefkvm: %v", err)
+		}
+		log.Printf("beefkvm: listening on http://%s?t=%s", *listen, session.token)
+	} else {
+		log.Printf("beefkvm: listening on http://%s (browser sign-in)", *listen)
+	}
+	httpServer := &http.Server{Addr: *listen, Handler: server, ReadHeaderTimeout: 10 * time.Second}
+	log.Fatal(httpServer.ListenAndServe())
+}
 
-	bridge := &bridge{
-		bmcAddr: bmcAddr,
-		host:    *host,
-		user:    *user,
-		pass:    *pass,
-		pin:     *pin,
-		fb:      video.NewFramebuffer(w, h),
+type bridgeConfig struct {
+	addr, host, pin, iso string
+	ipmiUser, ipmiPass   string
+	width, height        int
+}
+
+func (cfg bridgeConfig) open(user, pass string, browserLogin bool) (*bridge, error) {
+	b := &bridge{
+		bmcAddr: cfg.addr,
+		host:    cfg.host,
+		user:    user,
+		pass:    pass,
+		pin:     cfg.pin,
+		fb:      video.NewFramebuffer(cfg.width, cfg.height),
 		dec15:   video.NewDecoder(video.Depth15),
 		dec21:   video.NewDecoder(video.Depth21),
 		dec7g:   video.NewDecoder(video.Depth7Gray),
@@ -113,67 +139,35 @@ func main() {
 		decDCT:  video.NewJPEGDecoder(),
 		decAvo:  video.NewAvocentDecoder(),
 		decAvo2: video.NewAvocentV2(),
-		initW:   w, initH: h,
-		token:  token,
-		mounts: make(map[uint16]*mount),
+		initW:   cfg.width,
+		initH:   cfg.height,
+		mounts:  make(map[uint16]*mount),
 	}
-	if err := bridge.connectBMC(); err != nil {
-		log.Fatalf("beefkvm: BMC connect: %v", err)
+	if err := b.connectBMC(); err != nil {
+		return nil, fmt.Errorf("BMC connect: %w", err)
 	}
-	// pushLoop feeds the framebuffer to browser WebSockets; start it once so it
-	// survives BMC reconnects. superviseBMC re-establishes a dropped session.
-	go bridge.pushLoop()
-	go bridge.superviseBMC()
-
-	// If --iso given, open a KVM-VM subchannel (SessionType=4) to mount
-	// the ISO alongside the live KVM session.
-	if *iso != "" {
-		if err := bridge.mountISOSubchannel(*iso); err != nil {
-			log.Fatalf("beefkvm: mount ISO via subchannel: %v", err)
+	if cfg.iso != "" {
+		if err := b.mountISOSubchannel(cfg.iso); err != nil {
+			b.teardownSession()
+			return nil, fmt.Errorf("mount ISO: %w", err)
 		}
-		log.Printf("beefkvm: ISO mounted via KVM-VM subchannel: %s", *iso)
+		log.Printf("beefkvm: ISO mounted: %s", cfg.iso)
 	}
 
-	// If IPMI credentials are supplied, spin up the RMCP+ client for
-	// sensor + SEL (and Track B power once it lands). Session is opened
-	// lazily on first request so an unreachable BMC UDP port doesn't
-	// block beefkvm startup.
-	if *ipmiUser != "" && *ipmiPass != "" {
-		bridge.ipmi = newIPMI(*host, *ipmiUser, *ipmiPass)
+	// Open IPMI lazily so a missing UDP service cannot block sign-in.
+	ipmiUser, ipmiPass := cfg.ipmiUser, cfg.ipmiPass
+	if browserLogin && ipmiUser == "" && ipmiPass == "" {
+		ipmiUser, ipmiPass = user, pass
 	}
-
-	sub, _ := fs.Sub(webFS, "web")
-	// no-store on static assets so browsers never serve a stale index.html
-	// from a prior build (which would run old decode/keymap JS).
-	fileSrv := http.FileServer(http.FS(sub))
-	http.Handle("/", bridge.gate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store, must-revalidate")
-		fileSrv.ServeHTTP(w, r)
-	})))
-	http.HandleFunc("/ws", bridge.serveWS)
-	http.HandleFunc("/ws/sol", bridge.serveSOL)
-	http.Handle("/api/screen.png", bridge.gate(http.HandlerFunc(bridge.handleScreenPNG)))
-	http.Handle("/api/debug/drop", bridge.gate(http.HandlerFunc(bridge.handleDebugDrop)))
-	http.Handle("/api/cert", bridge.gate(http.HandlerFunc(bridge.handleCert)))
-	http.Handle("/api/smartcard", bridge.gate(http.HandlerFunc(bridge.handleSmartcard)))
-	http.Handle("/api/vm/mount", bridge.gate(http.HandlerFunc(bridge.handleVMMount)))
-	http.Handle("/api/vm/unmount", bridge.gate(http.HandlerFunc(bridge.handleVMUnmount)))
-	http.Handle("/api/vm/status", bridge.gate(http.HandlerFunc(bridge.handleVMStatus)))
-	http.Handle("/api/vm/upload", bridge.gate(http.HandlerFunc(bridge.handleVMUpload)))
-	bridge.registerIPMIHandlers(http.DefaultServeMux)
-
-	log.Printf("beefkvm: listening on http://%s?t=%s", *listen, token)
-	log.Printf("beefkvm: (open the URL above; the token cookie is set on first visit)")
-	log.Printf("beefkvm: BMC session live at %s res=%dx%d", bmcAddr, w, h)
-	if err := http.ListenAndServe(*listen, nil); err != nil {
-		log.Fatal(err)
+	if ipmiUser != "" && ipmiPass != "" {
+		b.ipmi = newIPMI(cfg.host, ipmiUser, ipmiPass)
 	}
+	return b, nil
 }
 
 type bridge struct {
 	bmcAddr, host, user, pass, pin string
 	initW, initH                   int
-	token                          string // required for all HTTP + WS reqs
 
 	sess    *apcp.Session
 	fb      *video.Framebuffer
@@ -190,22 +184,25 @@ type bridge struct {
 	// Decoded when the next fragment-start arrives.
 	avoAgg []byte
 
-	writeMu   sync.Mutex // guards writes to sess.Conn
-	vidMu     sync.Mutex // guards writes to the video companion socket
-	fbMu      sync.Mutex // guards b.fb pixels/state between decode and push/snapshot
-	sinkMu    sync.Mutex // guards subscribers
-	videoConn net.Conn   // the socket video frames arrive on (companion, or primary)
+	sessionMu sync.RWMutex // guards access to sess and videoConn
+	writeMu   sync.Mutex   // guards writes to sess.Conn
+	vidMu     sync.Mutex   // guards writes to the video companion socket
+	fbMu      sync.Mutex   // guards b.fb pixels/state between decode and push/snapshot
+	sinkMu    sync.Mutex   // guards subscribers
+	videoConn net.Conn     // the socket video frames arrive on (companion, or primary)
 	subs      []*subscriber
 
 	// sessDead is closed once when the current BMC session's video/control/
 	// heartbeat loop exits; superviseBMC waits on it to trigger a reconnect.
 	// hbStop signals the current session's heartbeat goroutine to end so a
 	// stale heartbeat can't outlive its socket across a reconnect.
-	sessDead chan struct{}
-	hbStop   chan struct{}
+	sessDead       chan struct{}
+	hbStop         chan struct{}
+	sessionWorkers sync.WaitGroup
 
-	mountsMu sync.Mutex
-	mounts   map[uint16]*mount
+	mountsMu     sync.Mutex
+	mounts       map[uint16]*mount
+	mountWorkers sync.WaitGroup
 
 	// ipmi is the RMCP+ session shared by sensor + SEL (Track C) and, when
 	// it lands, chassis control (Track B). nil when the operator hasn't
@@ -234,64 +231,28 @@ func min(a, b int) int {
 	return b
 }
 
-// gate wraps an http.Handler with token auth. Accepts either `t=<token>`
-// query string or the `ikvm-token` cookie. Rejects with 401 otherwise.
-func (b *bridge) gate(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if b.checkToken(r) {
-			http.SetCookie(w, &http.Cookie{
-				Name:     "ikvm-token",
-				Value:    b.token,
-				Path:     "/",
-				HttpOnly: true,
-				SameSite: http.SameSiteStrictMode,
-			})
-			next.ServeHTTP(w, r)
-			return
-		}
-		http.Error(w, "missing or bad token", http.StatusUnauthorized)
-	})
-}
-
-// checkToken verifies the request presents the session token via query or
-// cookie. Constant-time compare.
-func (b *bridge) checkToken(r *http.Request) bool {
-	if q := r.URL.Query().Get("t"); q != "" &&
-		subtle.ConstantTimeCompare([]byte(q), []byte(b.token)) == 1 {
-		return true
-	}
-	if c, err := r.Cookie("ikvm-token"); err == nil &&
-		subtle.ConstantTimeCompare([]byte(c.Value), []byte(b.token)) == 1 {
-		return true
-	}
-	return false
-}
-
-// sameOrigin returns true when the WebSocket Origin header matches the
-// listening host, blocking cross-site WebSocket hijacking.
-func sameOrigin(r *http.Request) bool {
-	o := r.Header.Get("Origin")
-	if o == "" {
-		return false
-	}
-	u, err := url.Parse(o)
-	if err != nil {
-		return false
-	}
-	return u.Host == r.Host
-}
-
 type subscriber struct {
 	conn *websocket.Conn
 	send chan []byte
-	done chan struct{}
+}
+
+// dialBMC bounds handshake and setup I/O as well as the TCP dial.
+func (b *bridge) dialBMC() (net.Conn, error) {
+	deadline := time.Now().Add(10 * time.Second)
+	conn, err := net.DialTimeout("tcp", b.bmcAddr, time.Until(deadline))
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (b *bridge) connectBMC() error {
 	sess := &apcp.Session{
-		Dial: func() (net.Conn, error) {
-			return net.DialTimeout("tcp", b.bmcAddr, 10*time.Second)
-		},
+		Dial: b.dialBMC,
 		UpgradeTLS: func(raw net.Conn) (net.Conn, error) {
 			return tlsdial.UpgradeToTLS(raw, b.host, b.pin)
 		},
@@ -303,80 +264,76 @@ func (b *bridge) connectBMC() error {
 	if err := sess.Open(); err != nil {
 		return err
 	}
-	b.sess = sess
-	log.Printf("bridge: KVM session ready (server v%d.%d) status=%d flags=0x%04x companion=%v",
-		sess.Setup.VersionMajor, sess.Setup.VersionMinor,
-		sess.KVMLoginResponse.Status, sess.KVMLoginResponse.Flags,
-		sess.KVMLoginResponse.NeedsCompanion)
+	var companion *apcp.Session
+	videoConn := sess.Conn
+	if sess.KVMLoginResponse.NeedsCompanion {
+		var err error
+		companion, err = b.openVideoCompanion(sess.KVMSessionID, sess.KVMLoginResponse.SessionID)
+		if err != nil {
+			sess.Conn.Close()
+			return fmt.Errorf("open video companion: %w", err)
+		}
+		videoConn = companion.Conn
+		log.Printf("bridge: video companion socket open")
+	}
 
-	// Per-session death signal: closed exactly once when the video, control,
-	// or heartbeat loop exits. superviseBMC blocks on it to reconnect.
+	res := make([]byte, 8)
+	binary.BigEndian.PutUint16(res[0:2], uint16(b.initW))
+	binary.BigEndian.PutUint16(res[2:4], uint16(b.initH))
+	for _, f := range []apcp.AVPTFrame{
+		{ID: 782, Payload: []byte{1, 1, 0, 0, 0, 0, 0, 0}},
+		{ID: 770, Payload: res},
+		{ID: 772, Payload: make([]byte, 8)},
+	} {
+		if _, err := sess.Conn.Write(f.Encode()); err != nil {
+			sess.Conn.Close()
+			videoConn.Close()
+			return fmt.Errorf("start KVM video: %w", err)
+		}
+	}
+
+	_ = sess.Conn.SetDeadline(time.Time{})
+	_ = videoConn.SetDeadline(time.Time{})
 	dead := make(chan struct{})
 	var deadOnce sync.Once
 	markDead := func() { deadOnce.Do(func() { close(dead) }) }
 	b.sessDead = dead
-
-	// Start heartbeat and video stream on the primary (input/control) socket.
-	stop := make(chan struct{})
-	b.hbStop = stop
-	hbDone := apcp.StartHeartbeat(sess, &b.writeMu, stop)
-	go func() {
-		if err := <-hbDone; err != nil {
-			log.Printf("bridge: PRIMARY heartbeat stopped: %v", err)
-		}
-		markDead()
-	}()
-
-	// If the server requires a companion socket for video, open one now.
-	// Server-assigned session ID is in KVMLoginResponse.SessionID and our
-	// client-random ID in sess.KVMSessionID.
-	videoConn := sess.Conn
-	if sess.KVMLoginResponse.NeedsCompanion {
-		vc, err := b.openVideoCompanion(sess.KVMSessionID, sess.KVMLoginResponse.SessionID)
-		if err != nil {
-			return fmt.Errorf("open video companion: %w", err)
-		}
-		videoConn = vc
-		log.Printf("bridge: video companion socket open")
-	}
+	b.hbStop = make(chan struct{})
+	b.sessionMu.Lock()
+	b.sess = sess
 	b.videoConn = videoConn
+	b.sessionMu.Unlock()
 
-	b.writeMu.Lock()
-	_, _ = sess.Conn.Write(apcp.AVPTFrame{ID: 782, Payload: []byte{1, 1, 0, 0, 0, 0, 0, 0}}.Encode())
-	res := make([]byte, 8)
-	binary.BigEndian.PutUint16(res[0:2], uint16(b.initW))
-	binary.BigEndian.PutUint16(res[2:4], uint16(b.initH))
-	_, _ = sess.Conn.Write(apcp.AVPTFrame{ID: 770, Payload: res}.Encode())
-	_, _ = sess.Conn.Write(apcp.AVPTFrame{ID: 772, Payload: make([]byte, 8)}.Encode())
-	b.writeMu.Unlock()
-	log.Printf("bridge: sent video-enable + set-res %dx%d + initial-frame", b.initW, b.initH)
-
-	// Install a JPEG debug printer so we see what the decoder outputs.
-	debugLimit := 3
-	debugCount := 0
+	var debugCount int
 	video.SetJPEGDebug(func(f string, args ...any) {
-		if debugCount < debugLimit {
+		if debugCount < 3 {
 			debugCount++
 			log.Printf("[jpeg] "+f, args...)
 		}
 	})
-
-	// Frame reader on the video socket (companion or primary). When it exits
-	// (EOF/error) the session is dead → signal the supervisor to reconnect.
-	go func() {
-		b.readVideoLoop(videoConn)
-		markDead()
-	}()
-	// Frame reader on the control socket if it differs (drains device status etc).
-	if videoConn != sess.Conn {
-		go func() {
+	startHeartbeat := func(s *apcp.Session, mu *sync.Mutex) {
+		done := apcp.StartHeartbeat(s, mu, b.hbStop)
+		b.sessionWorkers.Go(func() {
+			if err := <-done; err != nil {
+				log.Printf("bridge: heartbeat stopped: %v", err)
+			}
+			markDead()
+		})
+	}
+	startHeartbeat(sess, &b.writeMu)
+	if companion != nil {
+		startHeartbeat(companion, &b.vidMu)
+		b.sessionWorkers.Go(func() {
 			b.readControlLoop(sess.Conn)
 			markDead()
-		}()
+		})
 	}
-	// pushLoop is started once from main so it survives reconnects.
-	// Video is kept flowing by the per-frame ACK sent from readVideoLoop
-	// (frame id=0), not by polling — this BMC's stream is request/response.
+	b.sessionWorkers.Go(func() {
+		b.readVideoLoop(videoConn)
+		markDead()
+	})
+	log.Printf("bridge: KVM session ready at %s (server v%d.%d, companion=%v)",
+		b.bmcAddr, sess.Setup.VersionMajor, sess.Setup.VersionMinor, companion != nil)
 	return nil
 }
 
@@ -384,8 +341,9 @@ func (b *bridge) connectBMC() error {
 // a mid-session drop, exercising the reconnect supervisor. Token-gated. The
 // read loops error out → markDead → superviseBMC tears down and reconnects.
 func (b *bridge) handleDebugDrop(w http.ResponseWriter, r *http.Request) {
-	primary := b.sess
-	vc := b.videoConn
+	b.sessionMu.RLock()
+	primary, vc := b.sess, b.videoConn
+	b.sessionMu.RUnlock()
 	if vc != nil {
 		vc.Close()
 	}
@@ -397,66 +355,89 @@ func (b *bridge) handleDebugDrop(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(`{"ok":true,"dropped":true}`))
 }
 
-// superviseBMC keeps the BMC session alive across drops. It blocks on the
-// current session's death signal, tears the dead session down, then reconnects
-// with exponential backoff. Runs for the process lifetime; started once from
-// main after the initial connect succeeds.
-func (b *bridge) superviseBMC() {
+// run keeps the framebuffer and connection alive for the browser session.
+func (b *bridge) run(ctx context.Context) {
+	var push sync.WaitGroup
+	push.Go(func() { b.pushLoop(ctx) })
+	b.superviseBMC(ctx)
+	push.Wait()
+}
+
+func (b *bridge) superviseBMC(ctx context.Context) {
+	defer b.teardownSession()
+	backoff := time.Second
 	for {
-		<-b.sessDead
-		log.Printf("bridge: BMC session lost — reconnecting")
+		select {
+		case <-ctx.Done():
+			return
+		case <-b.sessDead:
+		}
 		b.teardownSession()
-		backoff := time.Second
 		for {
-			time.Sleep(backoff)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 			if err := b.connectBMC(); err != nil {
 				log.Printf("bridge: reconnect failed: %v (retry in %s)", err, backoff)
-				if backoff < 15*time.Second {
+				if backoff < 16*time.Second {
 					backoff *= 2
 				}
 				continue
 			}
-			log.Printf("bridge: BMC session re-established")
+			backoff = time.Second
 			break
 		}
 	}
 }
 
-// teardownSession closes the dead session's sockets and stops its heartbeat so
-// nothing from the old session leaks into the new one. b.sess is left pointing
-// at the (now-closed) old session until connectBMC swaps it — input writes to a
-// closed conn just error harmlessly, avoiding a nil-deref window.
 func (b *bridge) teardownSession() {
-	if b.hbStop != nil {
-		close(b.hbStop)
-		b.hbStop = nil
+	if b.hbStop == nil {
+		return
 	}
-	var primary net.Conn
-	if b.sess != nil {
-		primary = b.sess.Conn
+	close(b.hbStop)
+	b.hbStop = nil
+
+	b.sessionMu.Lock()
+	primary, vc := b.sess.Conn, b.videoConn
+	b.sess = nil
+	b.videoConn = nil
+	b.sessionMu.Unlock()
+	primary.Close()
+	if vc != primary {
+		vc.Close()
 	}
-	if b.videoConn != nil && b.videoConn != primary {
-		b.videoConn.Close()
-	}
-	if primary != nil {
-		primary.Close()
-	}
-	// Drop any half-accumulated multi-fragment tile so the fresh stream can't
-	// be corrupted by leftover bytes from the old one.
+	b.sessionWorkers.Wait()
+
+	// Drop any half-accumulated tile before the next video stream starts.
 	b.fbMu.Lock()
 	b.avoAgg = nil
 	b.fbMu.Unlock()
+}
+
+// close releases the remaining channels after browser requests have stopped.
+func (b *bridge) close() {
+	b.mountsMu.Lock()
+	for _, m := range b.mounts {
+		m.conn.Close()
+	}
+	b.mountsMu.Unlock()
+	b.mountWorkers.Wait()
+	if b.ipmi != nil && b.ipmi.client != nil {
+		b.ipmi.client.Close()
+	}
 }
 
 // openVideoCompanion opens a second TCP+TLS connection to the BMC with
 // SessionType=4 and sends the dc sync packet. Returns the authenticated
 // video-only conn. Companion path skips AVPT login — the dc packet is the
 // only identification the server needs.
-func (b *bridge) openVideoCompanion(clientSessID, serverSessID uint32) (net.Conn, error) {
+func (b *bridge) openVideoCompanion(clientSessID, serverSessID uint32) (*apcp.Session, error) {
 	sess := &apcp.Session{
-		Dial: func() (net.Conn, error) {
-			return net.DialTimeout("tcp", b.bmcAddr, 10*time.Second)
-		},
+		Dial: b.dialBMC,
 		UpgradeTLS: func(raw net.Conn) (net.Conn, error) {
 			return tlsdial.UpgradeToTLS(raw, b.host, b.pin)
 		},
@@ -471,18 +452,7 @@ func (b *bridge) openVideoCompanion(clientSessID, serverSessID uint32) (net.Conn
 		sess.Conn.Close()
 		return nil, fmt.Errorf("write dc: %w", err)
 	}
-	// The companion is a full-fledged socket that the BMC idle-times-out
-	// (~31s) if it goes quiet after the initial screen burst. Closing it
-	// cascades into the primary session teardown, which breaks input. Keep
-	// it alive with the same KVM id=1024 heartbeat the primary uses.
-	hbStop := make(chan struct{})
-	hbDone := apcp.StartHeartbeat(sess, &b.vidMu, hbStop)
-	go func() {
-		if err := <-hbDone; err != nil {
-			log.Printf("bridge: COMPANION heartbeat stopped: %v", err)
-		}
-	}()
-	return sess.Conn, nil
+	return sess, nil
 }
 
 // mountISOSubchannel is a convenience wrapper: opens an ISO from disk and
@@ -492,7 +462,7 @@ func (b *bridge) mountISOSubchannel(isoPath string) error {
 	if err != nil {
 		return fmt.Errorf("open ISO: %w", err)
 	}
-	if _, err := b.mountMediaSubchannel(media); err != nil {
+	if _, err := b.mountMediaSubchannel(media, ""); err != nil {
 		media.Close()
 		return err
 	}
@@ -504,17 +474,19 @@ func (b *bridge) mountISOSubchannel(isoPath string) error {
 // given media. Unlike a standalone SessionType=2, this rides on the same
 // KVM authentication (via dc sync), so it doesn't count as a second login.
 // Returns the mount handle for later status/unmount calls.
-func (b *bridge) mountMediaSubchannel(media *vm.Media) (*mount, error) {
-	if b.sess == nil {
+func (b *bridge) mountMediaSubchannel(media *vm.Media, tempPath string) (*mount, error) {
+	b.sessionMu.RLock()
+	connected := b.sess != nil
+	b.sessionMu.RUnlock()
+	if !connected {
 		return nil, fmt.Errorf("KVM session not open")
 	}
 
 	b.mountsMu.Lock()
+	defer b.mountsMu.Unlock()
 	if _, exists := b.mounts[0]; exists {
-		b.mountsMu.Unlock()
 		return nil, fmt.Errorf("drive_id=0 already mounted; unmount first")
 	}
-	b.mountsMu.Unlock()
 
 	subConn, err := b.openVMSession()
 	if err != nil {
@@ -552,13 +524,12 @@ func (b *bridge) mountMediaSubchannel(media *vm.Media) (*mount, error) {
 		media:     media,
 		conn:      subConn,
 		sess:      vmSess,
+		tempPath:  tempPath,
 		mountedAt: time.Now(),
 	}
-	b.mountsMu.Lock()
 	b.mounts[0] = m
-	b.mountsMu.Unlock()
 
-	go func() {
+	b.mountWorkers.Go(func() {
 		if err := vmSess.Run(); err != nil {
 			log.Printf("bridge: KVM-VM session ended: %v", err)
 		}
@@ -580,7 +551,7 @@ func (b *bridge) mountMediaSubchannel(media *vm.Media) (*mount, error) {
 			// and all uploaded contents.
 			os.RemoveAll(m.tempPath)
 		}
-	}()
+	})
 	return m, nil
 }
 
@@ -592,9 +563,7 @@ func (b *bridge) mountMediaSubchannel(media *vm.Media) (*mount, error) {
 // alongside the live KVM video session.
 func (b *bridge) openVMSession() (net.Conn, error) {
 	sess := &apcp.Session{
-		Dial: func() (net.Conn, error) {
-			return net.DialTimeout("tcp", b.bmcAddr, 10*time.Second)
-		},
+		Dial: b.dialBMC,
 		UpgradeTLS: func(raw net.Conn) (net.Conn, error) {
 			return tlsdial.UpgradeToTLS(raw, b.host, b.pin)
 		},
@@ -605,6 +574,7 @@ func (b *bridge) openVMSession() (net.Conn, error) {
 	if err := sess.Open(); err != nil {
 		return nil, err
 	}
+	_ = sess.Conn.SetDeadline(time.Time{})
 	return sess.Conn, nil
 }
 
@@ -850,10 +820,15 @@ func (b *bridge) handlePaletteUpdate(f apcp.AVPTFrame) {
 
 // pushLoop sends a full framebuffer PNG-ish binary payload to all
 // subscribers at ~20 fps when dirty.
-func (b *bridge) pushLoop() {
+func (b *bridge) pushLoop(ctx context.Context) {
 	t := time.NewTicker(50 * time.Millisecond)
 	defer t.Stop()
-	for range t.C {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
 		b.fbMu.Lock()
 		if !b.fb.Dirty {
 			b.fbMu.Unlock()
@@ -946,27 +921,20 @@ func (b *bridge) handleSmartcard(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, vcard.Status())
 }
 
-// serveWS upgrades to WebSocket. Requires a valid token and same-origin.
+// serveWS streams video and accepts input for the authenticated session.
 func (b *bridge) serveWS(w http.ResponseWriter, r *http.Request) {
-	if !b.checkToken(r) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	upgrader := websocket.Upgrader{
-		CheckOrigin: sameOrigin,
-	}
+	upgrader := websocket.Upgrader{CheckOrigin: sameOrigin}
 	c, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
-	sub := &subscriber{conn: c, send: make(chan []byte, 4), done: make(chan struct{})}
+	stop := context.AfterFunc(r.Context(), func() { c.Close() })
+	defer stop()
+	sub := &subscriber{conn: c, send: make(chan []byte, 4)}
 	b.sinkMu.Lock()
 	b.subs = append(b.subs, sub)
 	b.sinkMu.Unlock()
-	go b.readWS(sub)
-	go b.writeWS(sub)
 
-	// Send an initial full frame immediately.
 	b.fbMu.Lock()
 	buf := b.serializeFB()
 	b.fbMu.Unlock()
@@ -974,21 +942,34 @@ func (b *bridge) serveWS(w http.ResponseWriter, r *http.Request) {
 	case sub.send <- buf:
 	default:
 	}
-}
-
-func (b *bridge) writeWS(sub *subscriber) {
-	defer func() {
-		close(sub.done)
-		sub.conn.Close()
-	}()
-	for {
-		select {
-		case msg := <-sub.send:
-			if err := sub.conn.WriteMessage(websocket.BinaryMessage, msg); err != nil {
+	done := make(chan struct{})
+	var writer sync.WaitGroup
+	writer.Go(func() {
+		defer c.Close()
+		for {
+			select {
+			case <-done:
 				return
+			case msg := <-sub.send:
+				if err := c.WriteMessage(websocket.BinaryMessage, msg); err != nil {
+					return
+				}
 			}
 		}
+	})
+
+	b.readWS(sub)
+	close(done)
+	c.Close()
+	writer.Wait()
+	b.sinkMu.Lock()
+	for i, s := range b.subs {
+		if s == sub {
+			b.subs = slices.Delete(b.subs, i, i+1)
+			break
+		}
 	}
+	b.sinkMu.Unlock()
 }
 
 func (b *bridge) readWS(sub *subscriber) {
@@ -1009,6 +990,12 @@ func (b *bridge) readWS(sub *subscriber) {
 		if err := json.Unmarshal(msg, &evt); err != nil {
 			continue
 		}
+		b.sessionMu.RLock()
+		sess := b.sess
+		b.sessionMu.RUnlock()
+		if sess == nil {
+			continue
+		}
 		var frame []byte
 		switch evt.Type {
 		case "key":
@@ -1020,8 +1007,8 @@ func (b *bridge) readWS(sub *subscriber) {
 			// re-request initial frame). Lets the client repaint even when
 			// the screen is static and the BMC withholds change-tiles.
 			b.writeMu.Lock()
-			_, _ = b.sess.Conn.Write(apcp.AVPTFrame{ID: 782, Payload: []byte{1, 1, 0, 0, 0, 0, 0, 0}}.Encode())
-			_, _ = b.sess.Conn.Write(apcp.AVPTFrame{ID: 772, Payload: make([]byte, 8)}.Encode())
+			_, _ = sess.Conn.Write(apcp.AVPTFrame{ID: 782, Payload: []byte{1, 1, 0, 0, 0, 0, 0, 0}}.Encode())
+			_, _ = sess.Conn.Write(apcp.AVPTFrame{ID: 772, Payload: make([]byte, 8)}.Encode())
 			b.writeMu.Unlock()
 			continue
 		default:
@@ -1029,7 +1016,7 @@ func (b *bridge) readWS(sub *subscriber) {
 		}
 		if frame != nil {
 			b.writeMu.Lock()
-			_, err := b.sess.Conn.Write(frame)
+			_, err := sess.Conn.Write(frame)
 			b.writeMu.Unlock()
 			if err != nil {
 				log.Printf("input write error: %v", err)
@@ -1084,7 +1071,7 @@ func (b *bridge) handleVMMount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	m, err := b.mountMediaSubchannel(media)
+	m, err := b.mountMediaSubchannel(media, "")
 	if err != nil {
 		media.Close()
 		http.Error(w, err.Error(), http.StatusConflict)
@@ -1203,16 +1190,13 @@ func (b *bridge) handleVMUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	m, err := b.mountMediaSubchannel(media)
+	m, err := b.mountMediaSubchannel(media, dir)
 	if err != nil {
 		media.Close()
 		os.RemoveAll(dir)
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
-	// Track the whole temp dir so cleanup removes the parent, not just the file.
-	m.tempPath = dir
-
 	writeJSON(w, mountStatus(m))
 }
 
@@ -1229,8 +1213,3 @@ func mountStatus(m *mount) map[string]any {
 		"mounted_at":    m.mountedAt.UTC().Format(time.RFC3339),
 	}
 }
-
-// unused imports guard - keep referenced
-var _ = context.Background
-var _ = rand.Read
-var _ = big.NewInt

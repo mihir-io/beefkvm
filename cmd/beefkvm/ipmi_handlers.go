@@ -83,15 +83,15 @@ func (b *bridge) registerIPMIHandlers(mux *http.ServeMux) {
 	if b.ipmi == nil {
 		return
 	}
-	mux.Handle("/api/sensors", b.gate(http.HandlerFunc(b.handleSensors)))
-	mux.Handle("/api/sensors/stream", b.gate(http.HandlerFunc(b.handleSensorsStream)))
-	mux.Handle("/api/sel", b.gate(http.HandlerFunc(b.handleSEL)))
-	mux.Handle("/api/power/status", b.gate(http.HandlerFunc(b.handlePowerStatus)))
-	mux.Handle("/api/power", b.gate(http.HandlerFunc(b.handlePower)))
-	mux.Handle("/api/power/boot", b.gate(http.HandlerFunc(b.handlePowerBoot)))
-	mux.Handle("/api/system", b.gate(http.HandlerFunc(b.handleSystem)))
-	mux.Handle("/api/users", b.gate(http.HandlerFunc(b.handleUsers)))
-	mux.Handle("/api/network", b.gate(http.HandlerFunc(b.handleNetwork)))
+	mux.HandleFunc("/api/sensors", b.handleSensors)
+	mux.HandleFunc("/api/sensors/stream", b.handleSensorsStream)
+	mux.HandleFunc("/api/sel", b.handleSEL)
+	mux.HandleFunc("/api/power/status", b.handlePowerStatus)
+	mux.HandleFunc("/api/power", b.handlePower)
+	mux.HandleFunc("/api/power/boot", b.handlePowerBoot)
+	mux.HandleFunc("/api/system", b.handleSystem)
+	mux.HandleFunc("/api/users", b.handleUsers)
+	mux.HandleFunc("/api/network", b.handleNetwork)
 }
 
 // parseIPv4 turns "a.b.c.d" into 4 bytes.

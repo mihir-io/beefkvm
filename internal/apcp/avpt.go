@@ -128,10 +128,10 @@ type KVMLoginResponse struct {
 // both the extended (id 33541) and non-extended (33536) shapes.
 func DecodeKVMLoginResponse(f AVPTFrame) KVMLoginResponse {
 	r := KVMLoginResponse{}
-	if len(f.Payload) < 10 {
+	extended := f.ID == 33541
+	if len(f.Payload) < 9 || (extended && len(f.Payload) < 10) {
 		return r
 	}
-	extended := f.ID == 33541
 	r.Status = f.Payload[0]
 	if extended {
 		if len(f.Payload) >= 8 {

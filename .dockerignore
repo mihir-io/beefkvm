@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!go.mod
+!go.sum
+!cmd/
+!cmd/beefkvm/
+!cmd/beefkvm/**
+!internal/
+!internal/**
