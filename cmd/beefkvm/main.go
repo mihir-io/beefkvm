@@ -13,6 +13,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
 	"embed"
 	"encoding/binary"
 	"encoding/json"
@@ -56,11 +58,19 @@ func main() {
 		user     = flag.String("user", envOr("BMC_USER", "admin"), "BMC user")
 		pass     = flag.String("pass", envOr("BMC_PASS", ""), "BMC password")
 		pin      = flag.String("pin", envOr("BMC_PIN", ""), "BMC cert fingerprint")
-		listen   = flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
+		listen   = flag.String("listen", "127.0.0.1:8080", "HTTP listen address (redirects to HTTPS by default)")
 		lifetime = flag.Duration("session-timeout", 12*time.Hour, "browser sign-in lifetime")
+		remember = flag.String("remember-file", os.Getenv("BEEFKVM_REMEMBER_FILE"), "encrypted remembered-device file (defaults to the user config directory)")
 		secure   = flag.Bool("secure-cookie", false, "require HTTPS for the session cookie (for TLS reverse proxies)")
 		videoRes = flag.String("res", "1024x768", "initial video resolution")
 		iso      = flag.String("iso", "", "optional ISO to mount via KVM-VM subchannel (SessionType=4)")
+
+		tlsListen = flag.String("tls-listen", "127.0.0.1:8443", "HTTPS listen address")
+		tlsCert   = flag.String("tls-cert", "", "PEM certificate chain for HTTPS")
+		tlsKey    = flag.String("tls-key", "", "PEM private key for HTTPS")
+		tlsHosts  = flag.String("tls-hosts", "", "comma-separated DNS names and IPs for the self-signed certificate")
+		httpsPort = flag.Int("https-port", 0, "public HTTPS port for redirects (defaults to the HTTPS listen port)")
+		httpOnly  = flag.Bool("http-only", false, "serve the console over HTTP for loopback or a TLS reverse proxy")
 
 		ipmiUser    = flag.String("ipmi-user", os.Getenv("BMC_IPMI_USER"), "optional separate IPMI user")
 		ipmiPass    = flag.String("ipmi-pass", os.Getenv("BMC_IPMI_PASS"), "optional separate IPMI password")
@@ -80,6 +90,32 @@ func main() {
 	}
 	if *lifetime < time.Second {
 		log.Fatal("beefkvm: --session-timeout must be at least 1s")
+	}
+	if *httpsPort < 0 || *httpsPort > 65535 {
+		log.Fatal("beefkvm: --https-port must be between 1 and 65535, or 0 to use the HTTPS listen port")
+	}
+	if *httpOnly && (*tlsCert != "" || *tlsKey != "" || *tlsHosts != "" || *httpsPort != 0) {
+		log.Fatal("beefkvm: HTTPS certificate and redirect options require native HTTPS")
+	}
+	httpListener, err := net.Listen("tcp", *listen)
+	if err != nil {
+		log.Fatalf("beefkvm: %v", err)
+	}
+	var httpsListener net.Listener
+	var tlsConfig *tls.Config
+	if !*httpOnly {
+		cert, err := webCertificate(*tlsCert, *tlsKey, *tlsListen, *tlsHosts)
+		if err != nil {
+			log.Fatalf("beefkvm: HTTPS certificate: %v", err)
+		}
+		httpsListener, err = net.Listen("tcp", *tlsListen)
+		if err != nil {
+			log.Fatalf("beefkvm: %v", err)
+		}
+		tlsConfig = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+		if *tlsCert == "" {
+			log.Printf("beefkvm: generated a self-signed HTTPS certificate (SHA-256 %x)", sha256.Sum256(cert.Certificate[0]))
+		}
 	}
 
 	w, h := 1024, 768
@@ -104,18 +140,40 @@ func main() {
 	server := &consoleServer{
 		config: cfg, lifetime: *lifetime, secureCookie: *secure, legacy: *pass != "",
 	}
+	if !server.legacy && (httpsListener != nil || *secure) {
+		path, err := prepareRememberFile(*remember, cfg)
+		if err != nil {
+			log.Printf("beefkvm: remembered sign-in unavailable: %v", err)
+		} else {
+			server.rememberFile = path
+		}
+	}
+	consoleURL := "http://" + httpListener.Addr().String()
+	if httpsListener != nil {
+		consoleURL = "https://" + httpsListener.Addr().String()
+	}
 	if server.legacy {
 		// Preserve the launch-time mode for existing CLI and environment callers.
-		session, err := server.openSession(*user, *pass)
+		session, err := server.openSession(context.Background(), *user, *pass)
 		if err != nil {
 			log.Fatalf("beefkvm: %v", err)
 		}
-		log.Printf("beefkvm: listening on http://%s?t=%s", *listen, session.token)
+		log.Printf("beefkvm: listening on %s?t=%s", consoleURL, session.token)
 	} else {
-		log.Printf("beefkvm: listening on http://%s (browser sign-in)", *listen)
+		log.Printf("beefkvm: listening on %s (browser sign-in)", consoleURL)
 	}
-	httpServer := &http.Server{Addr: *listen, Handler: server, ReadHeaderTimeout: 10 * time.Second}
-	log.Fatal(httpServer.ListenAndServe())
+	httpServer := &http.Server{Handler: server, ReadHeaderTimeout: 10 * time.Second}
+	if httpsListener == nil {
+		log.Fatal(httpServer.Serve(httpListener))
+	}
+	if *httpsPort == 0 {
+		*httpsPort = httpsListener.Addr().(*net.TCPAddr).Port
+	}
+	httpServer.Handler = httpsRedirect(strconv.Itoa(*httpsPort))
+	log.Printf("beefkvm: redirecting HTTP on %s to HTTPS port %d", httpListener.Addr(), *httpsPort)
+	go func() { log.Fatal(httpServer.Serve(httpListener)) }()
+	httpsServer := &http.Server{Handler: server, TLSConfig: tlsConfig, ReadHeaderTimeout: 10 * time.Second}
+	log.Fatal(httpsServer.ServeTLS(httpsListener, "", ""))
 }
 
 type bridgeConfig struct {
@@ -124,7 +182,7 @@ type bridgeConfig struct {
 	width, height        int
 }
 
-func (cfg bridgeConfig) open(user, pass string, browserLogin bool) (*bridge, error) {
+func (cfg bridgeConfig) newBridge(user, pass string, browserLogin bool) *bridge {
 	b := &bridge{
 		bmcAddr: cfg.addr,
 		host:    cfg.host,
@@ -143,17 +201,6 @@ func (cfg bridgeConfig) open(user, pass string, browserLogin bool) (*bridge, err
 		initH:   cfg.height,
 		mounts:  make(map[uint16]*mount),
 	}
-	if err := b.connectBMC(); err != nil {
-		return nil, fmt.Errorf("BMC connect: %w", err)
-	}
-	if cfg.iso != "" {
-		if err := b.mountISOSubchannel(cfg.iso); err != nil {
-			b.teardownSession()
-			return nil, fmt.Errorf("mount ISO: %w", err)
-		}
-		log.Printf("beefkvm: ISO mounted: %s", cfg.iso)
-	}
-
 	// Open IPMI lazily so a missing UDP service cannot block sign-in.
 	ipmiUser, ipmiPass := cfg.ipmiUser, cfg.ipmiPass
 	if browserLogin && ipmiUser == "" && ipmiPass == "" {
@@ -162,7 +209,7 @@ func (cfg bridgeConfig) open(user, pass string, browserLogin bool) (*bridge, err
 	if ipmiUser != "" && ipmiPass != "" {
 		b.ipmi = newIPMI(cfg.host, ipmiUser, ipmiPass)
 	}
-	return b, nil
+	return b
 }
 
 type bridge struct {
@@ -251,6 +298,14 @@ func (b *bridge) dialBMC() (net.Conn, error) {
 }
 
 func (b *bridge) connectBMC() error {
+	sess, err := b.loginBMC()
+	if err != nil {
+		return err
+	}
+	return b.startBMC(sess)
+}
+
+func (b *bridge) loginBMC() (*apcp.Session, error) {
 	sess := &apcp.Session{
 		Dial: b.dialBMC,
 		UpgradeTLS: func(raw net.Conn) (net.Conn, error) {
@@ -262,6 +317,15 @@ func (b *bridge) connectBMC() error {
 		Preempt:  true,
 	}
 	if err := sess.Open(); err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
+// startBMC takes ownership of an authenticated primary connection.
+func (b *bridge) startBMC(sess *apcp.Session) error {
+	if err := sess.Conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		sess.Conn.Close()
 		return err
 	}
 	var companion *apcp.Session

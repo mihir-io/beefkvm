@@ -246,12 +246,22 @@ Start the console with the BMC address and pin:
 beefkvm --host bmc.example --pin "$BMC_PIN"
 ```
 
-Open `http://127.0.0.1:8080` and sign in with your BMC username and password.
+Open `https://127.0.0.1:8443` and sign in with your BMC username and password.
+Port 8080 redirects browsers to HTTPS. BeefKVM creates a self-signed certificate
+in memory on each start and logs its SHA-256 fingerprint. Verify that fingerprint
+before trusting the certificate in your browser. Supply `--tls-cert` and
+`--tls-key` with PEM files to use your own certificate.
 The browser stays signed in across page reloads and browser restarts for
 12 hours by default. Set `--session-timeout` (for example, `8h`) to change that
 duration. Signing out, expiration, or restarting beefkvm ends the session.
+Choose **Remember this device for 30 days** at sign-in to reconnect
+automatically on this browser after the session ends, including after server
+restarts. Signing out forgets the device. A successful manual sign-in replaces
+any previous saved sign-in, and only the selected browser address can use it.
 One browser session can control the BMC at a time, and tabs in the same browser
-share it.
+share it. Signing in from another browser with the same BMC credentials closes
+the previous session and reconnects to the BMC. A different account can take
+over if the BMC accepts its KVM login while the previous connection is active.
 
 The sign-in credentials also enable the IPMI tabs if the BMC account has IPMI
 access. Use `--ipmi-user` and `--ipmi-pass` (or `BMC_IPMI_USER` and
@@ -261,15 +271,31 @@ For existing launch-time workflows, `--pass` or `BMC_PASS` still selects the
 local token mode and prints the URL to open. `--user` and `BMC_USER` select the
 BMC account in that mode. Remove the startup password to use browser sign-in.
 
+### Install as an app
+
+Use **Install this site as an app** in Edge, **Install** in Firefox for
+Android, or the web apps button in Firefox for Windows where available.
+Use an HTTPS address trusted by your device for installability. The installed
+app needs a connection to BeefKVM and opens the console in its own window.
+
 ## Security posture
 
 Please read this before exposing it to anything.
 
-- The listener defaults to `127.0.0.1`. For an OpenWRT LAN deployment, bind or
-  publish it only on the LAN side. Serve the browser UI through an HTTPS
-  reverse proxy that preserves the public Host header and supports WebSocket
-  upgrades. Run beefkvm with `--secure-cookie` behind that proxy so the browser
-  sends its session cookie over HTTPS only.
+- Both listeners default to `127.0.0.1`. For an OpenWRT deployment, publish
+  them only on the intended private addresses. The Docker image listens on
+  8080 and 8443 and expects host port mappings `80:8080` and `443:8443`.
+  Use `--https-port` if publishing a different external HTTPS port. Add the
+  service's DNS names and IPs to the generated certificate with `--tls-hosts`
+  (for example, `--tls-hosts arch-bmc.mgmt,192.168.3.2`).
+- Remembered sign-in uses a Secure, HttpOnly browser cookie as the key to an
+  encrypted credential file. It is available only over HTTPS. Set
+  `--remember-file` or `BEEFKVM_REMEMBER_FILE` to choose the file location.
+  Mount a named volume such as `-v beefkvm-state:/state` in Docker so the file
+  survives container replacement.
+- Behind a TLS reverse proxy, you can use `--http-only --secure-cookie` on a
+  private backend listener. The proxy should preserve the public Host header
+  and support WebSocket upgrades.
 - Use browser sign-in for a shared LAN service. Launch-time token mode prints
   a URL credential intended for local use.
 - **Certificate pinning is the only transport authentication.** A pin mismatch

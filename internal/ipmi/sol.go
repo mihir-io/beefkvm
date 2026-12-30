@@ -1,6 +1,7 @@
 package ipmi
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"sync"
@@ -38,7 +39,12 @@ func (sol *SOL) AcksSeen() int64 { return atomic.LoadInt64(&sol.acksSeen) }
 // OpenSOL dials a fresh RMCP+ session, activates the SOL payload, and starts a
 // receive loop delivering serial bytes to onData. Call Close to deactivate.
 func OpenSOL(host, user, pass string, onData func([]byte)) (*SOL, error) {
-	s, err := Dial(host, user, pass)
+	return OpenSOLContext(context.Background(), host, user, pass, onData)
+}
+
+// OpenSOLContext allows the caller to cancel the dial and activation.
+func OpenSOLContext(ctx context.Context, host, user, pass string, onData func([]byte)) (*SOL, error) {
+	s, err := dial(ctx, host, user, pass)
 	if err != nil {
 		return nil, err
 	}
@@ -56,6 +62,8 @@ func OpenSOL(host, user, pass string, onData func([]byte)) (*SOL, error) {
 		s.Close()
 		return nil, fmt.Errorf("ipmi: SOL Activate Payload cc=0x%02x (%s)", cc, activateErr(cc))
 	}
+	// Once activated, the caller closes SOL to stop its I/O and deactivate it.
+	s.ctx = context.Background()
 	sol := &SOL{
 		s:        s,
 		onData:   onData,
@@ -198,7 +206,10 @@ func (sol *SOL) Close() error {
 	case <-time.After(time.Second):
 	}
 	sol.txMu.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	sol.s.ctx = ctx
 	_, _, _ = sol.s.rawCall(netFnAppReq, 0x49, []byte{payloadSOL, 0x01, 0x00, 0x00, 0x00, 0x00})
+	cancel()
 	sol.txMu.Unlock()
 	return sol.s.Close()
 }

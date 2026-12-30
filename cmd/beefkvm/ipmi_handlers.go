@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -15,11 +16,11 @@ import (
 // ipmiState is the bridge's IPMI subsystem: lazy-opened session, cached
 // SDR list, and a mutex to serialise access. Held as bridge.ipmi.
 type ipmiState struct {
+	ctx     context.Context
 	mu      sync.Mutex
 	client  *ipmi.Client
 	sensors []ipmi.Sensor // SDR cache (populated on first sensor read)
 	loaded  bool
-	open    bool
 	host    string
 	user    string
 	pass    string
@@ -29,36 +30,24 @@ func newIPMI(host, user, pass string) *ipmiState {
 	return &ipmiState{host: host, user: user, pass: pass}
 }
 
-// ensure opens the IPMI session on first use and caches the SDR list.
-// Subsequent calls no-op. Returns the client + cached sensors, or an
-// error if either step failed.
-func (s *ipmiState) ensure() (*ipmi.Client, []ipmi.Sensor, error) {
+// ensure opens the IPMI session on first use. Sensor discovery runs separately.
+func (s *ipmiState) ensure() (*ipmi.Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.open {
-		c, err := ipmi.Open(s.host, s.user, s.pass)
+	if s.client == nil {
+		c, err := ipmi.OpenContext(s.ctx, s.host, s.user, s.pass)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		s.client = c
-		s.open = true
 	}
-	if !s.loaded {
-		list, err := s.client.ScanSensors()
-		if err != nil {
-			// Don't cache on failure; next request retries.
-			return s.client, nil, err
-		}
-		s.sensors = list
-		s.loaded = true
-	}
-	return s.client, s.sensors, nil
+	return s.client, nil
 }
 
 // readSnapshot pulls Get Sensor Reading for every cached SDR. Returns a
 // slice suitable for JSON encoding to the browser.
 func (s *ipmiState) readSnapshot() ([]ipmi.Reading, error) {
-	c, sensors, err := s.ensure()
+	c, err := s.ensure()
 	if err != nil {
 		return nil, err
 	}
@@ -67,14 +56,22 @@ func (s *ipmiState) readSnapshot() ([]ipmi.Reading, error) {
 	// IPMI endpoint (power, SEL, users) hang along with it.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return c.ReadAllDeadline(sensors, time.Now().Add(8*time.Second)), nil
+	if !s.loaded {
+		list, err := c.ScanSensors()
+		if err != nil {
+			return nil, err
+		}
+		s.sensors = list
+		s.loaded = true
+	}
+	return c.ReadAllDeadline(s.sensors, time.Now().Add(8*time.Second)), nil
 }
 
 // openSOL activates a native Serial-over-LAN session against the BMC using the
 // IPMI credentials. It uses a fresh RMCP+ session (separate from the sensor
 // client) so serial streaming can't stall sensor/power polling.
-func (s *ipmiState) openSOL(onData func([]byte)) (*ipmi.SOL, error) {
-	return ipmi.OpenSOL(s.host, s.user, s.pass, onData)
+func (s *ipmiState) openSOL(ctx context.Context, onData func([]byte)) (*ipmi.SOL, error) {
+	return ipmi.OpenSOLContext(ctx, s.host, s.user, s.pass, onData)
 }
 
 // registerIPMIHandlers wires the /api/sensors + /api/sel + /api/power
@@ -112,7 +109,7 @@ func parseIPv4(s string) ([]byte, error) {
 // are inherently risky — changing the IP of the channel you're connected
 // through drops the session — so the browser gates POST behind confirmation.
 func (b *bridge) handleNetwork(w http.ResponseWriter, r *http.Request) {
-	client, _, err := b.ipmi.ensure()
+	client, err := b.ipmi.ensure()
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, err)
 		return
@@ -178,7 +175,7 @@ func (b *bridge) handleNetwork(w http.ResponseWriter, r *http.Request) {
 // POST body: {id, name?, password?, privilege?, enabled?}. Only the provided
 // fields are applied, in a safe order (name → privilege → password → enable).
 func (b *bridge) handleUsers(w http.ResponseWriter, r *http.Request) {
-	client, _, err := b.ipmi.ensure()
+	client, err := b.ipmi.ensure()
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, err)
 		return
@@ -251,7 +248,7 @@ func (b *bridge) handleUsers(w http.ResponseWriter, r *http.Request) {
 // tab: firmware/IPMI versions, manufacturer/product IDs, and board/product
 // FRU fields. Individual pieces degrade gracefully if the BMC rejects them.
 func (b *bridge) handleSystem(w http.ResponseWriter, r *http.Request) {
-	client, _, err := b.ipmi.ensure()
+	client, err := b.ipmi.ensure()
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, err)
 		return
@@ -292,7 +289,7 @@ func (b *bridge) handleSensorsStream(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
+	flusher.Flush()
 
 	send := func() {
 		readings, err := b.ipmi.readSnapshot()
@@ -300,7 +297,8 @@ func (b *bridge) handleSensorsStream(w http.ResponseWriter, r *http.Request) {
 			// Keep the connection alive on transient errors — the BMC may
 			// come back on the next tick. The browser hides the tile grid
 			// and shows the error string.
-			fmt.Fprintf(w, "event: error\ndata: %s\n\n", err.Error())
+			buf, _ := json.Marshal(err.Error())
+			fmt.Fprintf(w, "event: ipmi-error\ndata: %s\n\n", buf)
 			flusher.Flush()
 			return
 		}
@@ -351,7 +349,7 @@ func (b *bridge) handleSELGet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	client, _, err := b.ipmi.ensure()
+	client, err := b.ipmi.ensure()
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, err)
 		return
@@ -381,7 +379,7 @@ func (b *bridge) handleSELGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *bridge) handleSELClear(w http.ResponseWriter, r *http.Request) {
-	client, _, err := b.ipmi.ensure()
+	client, err := b.ipmi.ensure()
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, err)
 		return
@@ -400,7 +398,7 @@ func (b *bridge) handleSELClear(w http.ResponseWriter, r *http.Request) {
 
 // handlePowerStatus returns the current chassis power state.
 func (b *bridge) handlePowerStatus(w http.ResponseWriter, r *http.Request) {
-	client, _, err := b.ipmi.ensure()
+	client, err := b.ipmi.ensure()
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, err)
 		return
@@ -435,7 +433,7 @@ func (b *bridge) handlePower(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err)
 		return
 	}
-	client, _, err := b.ipmi.ensure()
+	client, err := b.ipmi.ensure()
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, err)
 		return
@@ -477,7 +475,7 @@ func (b *bridge) handlePowerBoot(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err)
 		return
 	}
-	client, _, err := b.ipmi.ensure()
+	client, err := b.ipmi.ensure()
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, err)
 		return

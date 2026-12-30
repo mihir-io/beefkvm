@@ -1,16 +1,21 @@
 package ipmi
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"time"
 )
 
+var errNoResponse = errors.New("ipmi: no response after retries")
+
 // Session holds the RMCP+ state for one authenticated IPMI conversation.
 // Not safe for concurrent use — callers hold a mutex around Send.
 type Session struct {
+	ctx         context.Context
 	conn        *net.UDPConn
 	addr        *net.UDPAddr
 	sessionID   uint32 // managed-system session ID (assigned by BMC)
@@ -26,6 +31,13 @@ type Session struct {
 // (HMAC-SHA1 / HMAC-SHA1-96 / AES-CBC-128) and Administrator privilege.
 // On failure it returns the RAKP status code inside the error string.
 func Dial(host, user, pass string) (*Session, error) {
+	return dial(context.Background(), host, user, pass)
+}
+
+func dial(ctx context.Context, host, user, pass string) (*Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, fmt.Sprint(IPMIPort)))
 	if err != nil {
 		return nil, fmt.Errorf("ipmi: resolve: %w", err)
@@ -35,6 +47,7 @@ func Dial(host, user, pass string) (*Session, error) {
 		return nil, fmt.Errorf("ipmi: dial: %w", err)
 	}
 	s := &Session{
+		ctx:     ctx,
 		conn:    conn,
 		addr:    addr,
 		timeout: 2 * time.Second,
@@ -63,6 +76,9 @@ func Dial(host, user, pass string) (*Session, error) {
 func (s *Session) Close() error {
 	if s.sessionID != 0 {
 		// Best-effort session close via App / Close Session (NetFn=0x06 0x3C).
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		s.ctx = ctx
 		body := make([]byte, 4)
 		binary.LittleEndian.PutUint32(body, s.sessionID)
 		_, _, _ = s.rawCall(netFnAppReq, 0x3C, body)
@@ -232,33 +248,39 @@ func padKey(pass string) []byte {
 func (s *Session) roundtrip(payloadType byte, sessionID, seq uint32,
 	payload, k1, k2, iv []byte) ([]byte, error) {
 
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(s.ctx, func() { _ = s.conn.Close() })
+	defer stop()
 	pkt := buildRMCPPlus(payloadType, sessionID, seq, payload, k1, k2, iv)
 
 	backoff := []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond}
 	buf := make([]byte, 2048)
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if _, err := s.conn.Write(pkt); err != nil {
-			lastErr = err
-			time.Sleep(backoff[attempt])
-			continue
+	for _, delay := range backoff {
+		if err := s.ctx.Err(); err != nil {
+			return nil, err
 		}
-		_ = s.conn.SetReadDeadline(time.Now().Add(s.timeout))
-		n, err := s.conn.Read(buf)
-		if err != nil {
-			lastErr = err
-			time.Sleep(backoff[attempt])
-			continue
+		if _, lastErr = s.conn.Write(pkt); lastErr == nil {
+			_ = s.conn.SetReadDeadline(time.Now().Add(s.timeout))
+			var n int
+			n, lastErr = s.conn.Read(buf)
+			if lastErr == nil {
+				var reply []byte
+				_, _, _, reply, lastErr = parseRMCPPlus(buf[:n], k1, k2)
+				if lastErr == nil {
+					return reply, nil
+				}
+			}
 		}
-		_, _, _, payloadOut, perr := parseRMCPPlus(buf[:n], k1, k2)
-		if perr != nil {
-			lastErr = perr
-			time.Sleep(backoff[attempt])
-			continue
+		select {
+		case <-s.ctx.Done():
+			return nil, s.ctx.Err()
+		case <-time.After(delay):
 		}
-		return payloadOut, nil
 	}
-	return nil, fmt.Errorf("ipmi: no response after retries: %v", lastErr)
+	return nil, fmt.Errorf("%w: %v", errNoResponse, lastErr)
 }
 
 // rawCall executes an IPMI request over the authenticated session and

@@ -39,7 +39,7 @@ func (b *bridge) serveSOL(w http.ResponseWriter, r *http.Request) {
 		wmu.Unlock()
 	}
 
-	sol, err := b.ipmi.openSOL(func(data []byte) { writeBin(data) })
+	sol, err := b.ipmi.openSOL(r.Context(), func(data []byte) { writeBin(data) })
 	if err != nil {
 		writeText("\r\n*** SOL activate failed: " + err.Error() + " ***\r\n")
 		log.Printf("bridge: SOL activate failed: %v", err)

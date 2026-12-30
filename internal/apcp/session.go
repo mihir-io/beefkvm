@@ -25,6 +25,9 @@ const (
 // ErrKVMLoginRejected indicates that the BMC denied the KVM login.
 var ErrKVMLoginRejected = errors.New("apcp: KVM login rejected")
 
+// ErrKVMChannelBusy indicates that the BMC could not allocate a KVM channel.
+var ErrKVMChannelBusy = errors.New("KVM channel in use")
+
 // Session drives the client half of the APCP handshake and holds the
 // resulting authenticated stream. It never dials TCP or upgrades TLS itself;
 // callers supply hooks. That keeps the state machine testable and lets
@@ -146,6 +149,10 @@ func (s *Session) Open() error {
 			return fmt.Errorf("apcp.Session: invalid KVM login response (id=%d, %d bytes)", lr.ID, len(lr.Payload))
 		}
 		if lr.Payload[0] != 0 {
+			switch lr.Payload[0] {
+			case 4, 6, 8, 11:
+				return fmt.Errorf("%w: %w (status %d)", ErrKVMLoginRejected, ErrKVMChannelBusy, lr.Payload[0])
+			}
 			return fmt.Errorf("%w: status %d", ErrKVMLoginRejected, lr.Payload[0])
 		}
 		if len(lr.Payload) < 9 || (lr.ID == 33541 && len(lr.Payload) < 10) {

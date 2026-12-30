@@ -37,15 +37,16 @@ const (
 	BootBIOS       BootDevice = 0x18
 )
 
-// getChassisStatus issues NetFn=Chassis / cmd=0x01 and parses the response.
-func (s *Session) getChassisStatus() (*ChassisStatus, error) {
-	cc, data, err := s.rawCall(netFnChassisReq, cmdGetChassisStatus, nil)
+// PowerStatus returns the current chassis power state and last-event summary.
+func (c *Client) PowerStatus() (*ChassisStatus, error) {
+	resp, err := c.Send(netFnChassisReq, cmdGetChassisStatus, nil)
 	if err != nil {
 		return nil, err
 	}
-	if cc != 0 {
-		return nil, fmt.Errorf("ipmi: Get Chassis Status cc=0x%02x", cc)
+	if resp[0] != 0 {
+		return nil, fmt.Errorf("ipmi: Get Chassis Status cc=0x%02x", resp[0])
 	}
+	data := resp[1:]
 	if len(data) < 3 {
 		return nil, fmt.Errorf("ipmi: chassis status too short (%d)", len(data))
 	}
@@ -85,13 +86,13 @@ func (s *Session) getChassisStatus() (*ChassisStatus, error) {
 
 // chassisControl sends a Chassis Control (0x02) command with the given
 // action byte. Response has no data.
-func (s *Session) chassisControl(action byte) error {
-	cc, _, err := s.rawCall(netFnChassisReq, cmdChassisControl, []byte{action})
+func (c *Client) chassisControl(action byte) error {
+	resp, err := c.Send(netFnChassisReq, cmdChassisControl, []byte{action})
 	if err != nil {
 		return err
 	}
-	if cc != 0 {
-		return fmt.Errorf("ipmi: Chassis Control(%02x) cc=0x%02x", action, cc)
+	if resp[0] != 0 {
+		return fmt.Errorf("ipmi: Chassis Control(%02x) cc=0x%02x", action, resp[0])
 	}
 	return nil
 }
@@ -99,7 +100,7 @@ func (s *Session) chassisControl(action byte) error {
 // setBootDevice programs a one-time boot override via Set System Boot
 // Options (parameter 5: Boot Flags). Only the "boot device" bits are set;
 // the "valid" bit is asserted so the BMC applies on next boot only.
-func (s *Session) setBootDevice(dev BootDevice) error {
+func (c *Client) setBootDevice(dev BootDevice) error {
 	// Set System Boot Options, parameter 5 (Boot Flags). Per §28.13 the boot
 	// flags parameter is EXACTLY 5 data bytes — sending 6 (as before) makes the
 	// BMC reject with cc=0xC7 "request data length invalid". Wire order:
@@ -115,12 +116,12 @@ func (s *Session) setBootDevice(dev BootDevice) error {
 		0x00,      // data4
 		0x00,      // data5
 	}
-	cc, _, err := s.rawCall(netFnChassisReq, cmdSetBootOptions, body)
+	resp, err := c.Send(netFnChassisReq, cmdSetBootOptions, body)
 	if err != nil {
 		return err
 	}
-	if cc != 0 {
-		return fmt.Errorf("ipmi: Set Boot Options cc=0x%02x", cc)
+	if resp[0] != 0 {
+		return fmt.Errorf("ipmi: Set Boot Options cc=0x%02x", resp[0])
 	}
 	return nil
 }

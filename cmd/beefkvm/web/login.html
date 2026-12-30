@@ -5,19 +5,31 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in — beefkvm</title>
 <link rel="stylesheet" href="/base.css">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<meta name="theme-color" content="#222222">
 </head>
 <body>
 <header>beefkvm</header>
 <main class="login-main">
   <form class="login-form" method="post" action="/login">
     <h1>Sign in to the BMC</h1>
-    {{if .}}<p class="login-error" role="alert">{{.}}</p>{{end}}
+    {{if .Message}}<p class="login-error" role="alert">{{.Message}}</p>{{end}}
     <label>Username
       <input name="username" autocomplete="username" maxlength="96" required autofocus>
     </label>
     <label>Password
       <input name="password" type="password" autocomplete="current-password" maxlength="96" required>
     </label>
+    {{if .CanRemember}}
+    <label class="remember-device">
+      <input name="remember" type="checkbox" aria-describedby="remember-note">
+      <span>Remember this device for 30 days
+        <small id="remember-note">Opens the console automatically. Sign out to forget this device.</small>
+      </span>
+    </label>
+    {{end}}
     <button class="session-button" type="submit">Sign in</button>
   </form>
 </main>
